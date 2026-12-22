@@ -546,15 +546,30 @@
     syncMediaPlayback(false);
   }
 
+  let sseConnected = false;
+
+  async function fetchState() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.ok) {
+        const snap = await res.json();
+        applySnapshot(snap);
+      }
+    } catch {}
+  }
+
   function connectSSE() {
     const roleParam = (isControlRoute && isHost) ? "?role=host" : "";
     const es = new EventSource("/api/events" + roleParam);
 
     es.addEventListener("open", () => {
+      sseConnected = true;
       el.connectionPill.hidden = true;
     });
 
     es.addEventListener("state", (ev) => {
+      sseConnected = true;
+      el.connectionPill.hidden = true;
       try {
         const snap = JSON.parse(ev.data);
         applySnapshot(snap);
@@ -562,6 +577,7 @@
     });
 
     es.addEventListener("error", () => {
+      sseConnected = false;
       el.connectionPill.hidden = false;
     });
   }
@@ -917,14 +933,18 @@
     } catch {}
 
     updateHostVisibility();
+    await fetchState();
     connectSSE();
 
     setInterval(updateClockDisplays, 500);
     setInterval(() => {
+      if (!sseConnected) {
+        fetchState();
+      }
       if (state && state.playing && state.mode === "media" && userUnlocked) {
         syncMediaPlayback(false);
       }
-    }, 3000);
+    }, 2500);
 
     requestAnimationFrame(drawVisualizer);
   }
