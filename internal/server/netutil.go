@@ -20,37 +20,48 @@ func GenerateToken(numBytes int) string {
 
 // DiscoverLANIPs returns non-loopback IPv4 addresses on active network interfaces.
 func DiscoverLANIPs() []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
 	var ips []string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 				continue
 			}
-			ip4 := ip.To4()
-			if ip4 == nil {
+			addrs, err := iface.Addrs()
+			if err != nil {
 				continue
 			}
-			ips = append(ips, ip4.String())
+			for _, addr := range addrs {
+				var ip net.IP
+				switch v := addr.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil || ip.IsLoopback() {
+					continue
+				}
+				ip4 := ip.To4()
+				if ip4 == nil {
+					continue
+				}
+				ips = append(ips, ip4.String())
+			}
 		}
 	}
+
+	// Fallback for Android 11+ where netlink interface enumeration is blocked by SELinux
+	if len(ips) == 0 {
+		if conn, err := net.Dial("udp4", "8.8.8.8:80"); err == nil {
+			if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil && !ua.IP.IsLoopback() {
+				if ip4 := ua.IP.To4(); ip4 != nil {
+					ips = append(ips, ip4.String())
+				}
+			}
+			_ = conn.Close()
+		}
+	}
+
 	sort.Slice(ips, func(i, j int) bool {
 		return ipPriority(ips[i]) < ipPriority(ips[j])
 	})

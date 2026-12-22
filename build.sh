@@ -21,12 +21,7 @@ targets=(
 for target in "${targets[@]}"; do
   read -r goos goarch outname <<< "$target"
   echo "  -> $goos/$goarch => $OUT_DIR/$outname"
-  if [[ "$goos" == "android" ]]; then
-    # Android/Termux runs native linux/arm64 static binaries cleanly without NDK CGo
-    CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/$outname" ./cmd/lanstream
-  else
-    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/$outname" ./cmd/lanstream
-  fi
+  CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/$outname" ./cmd/lanstream
 done
 
 echo "Done! Binaries:"
