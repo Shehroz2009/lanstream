@@ -1,0 +1,245 @@
+package term
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"lanstream/internal/player"
+	"lanstream/internal/sysaudio"
+)
+
+// Controller handles interactive server-side playback control from the terminal.
+type Controller struct {
+	engine      *player.Engine
+	broadcaster *sysaudio.Broadcaster
+	onQuit      func()
+}
+
+// NewController creates a terminal playback controller.
+func NewController(engine *player.Engine, broadcaster *sysaudio.Broadcaster, onQuit func()) *Controller {
+	return &Controller{
+		engine:      engine,
+		broadcaster: broadcaster,
+		onQuit:      onQuit,
+	}
+}
+
+// Run starts reading hotkeys or line commands until ctx is canceled or user presses q.
+func (c *Controller) Run(ctx context.Context) {
+	if !isTerminal(os.Stdin) {
+		return
+	}
+
+	restore, raw := enableRawMode()
+	defer restore()
+
+	if raw {
+		fmt.Println("Клавиши управления: [Space/p] пауза  [n] вперёд  [b] назад  [r/f] -10с/+10с  [R/F] -30с/+30с  [s] смешать  [l] повтор  [0] сначала  [q] выход")
+		c.runRawLoop(ctx)
+	} else {
+		fmt.Println("Команды (введите и нажмите Enter): p (пауза), n (вперёд), b (назад), +10/-10/+30/-30, s (смешать), l (повтор), 0 (сначала), status, q (выход)")
+		c.runLineLoop(ctx)
+	}
+}
+
+func (c *Controller) runRawLoop(ctx context.Context) {
+	keyCh := make(chan []byte, 16)
+	go func() {
+		buf := make([]byte, 8)
+		for {
+			n, err := os.Stdin.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				keyCh <- cp
+			}
+			if err != nil {
+				close(keyCh)
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case seq, ok := <-keyCh:
+			if !ok {
+				return
+			}
+			if c.handleKeySeq(seq) {
+				return
+			}
+		}
+	}
+}
+
+func (c *Controller) runLineLoop(ctx context.Context) {
+	lineCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			lineCh <- strings.TrimSpace(sc.Text())
+		}
+		close(lineCh)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-lineCh:
+			if !ok {
+				return
+			}
+			if c.handleLineCommand(line) {
+				return
+			}
+		}
+	}
+}
+
+func (c *Controller) handleKeySeq(seq []byte) bool {
+	// Handle ANSI arrow keys: ESC [ C (right), ESC [ D (left)
+	if len(seq) >= 3 && seq[0] == 27 && seq[1] == '[' {
+		switch seq[2] {
+		case 'C': // Right arrow -> +10s
+			c.apply(c.engine.SeekBy(10), "Перемотка +10с")
+			return false
+		case 'D': // Left arrow -> -10s
+			c.apply(c.engine.SeekBy(-10), "Перемотка -10с")
+			return false
+		case 'A': // Up arrow -> next
+			c.apply(c.engine.Next(), "Следующий трек")
+			return false
+		case 'B': // Down arrow -> prev
+			c.apply(c.engine.Prev(), "Предыдущий трек")
+			return false
+		}
+		return false
+	}
+
+	switch seq[0] {
+	case ' ', 'p', 'P':
+		c.apply(c.engine.TogglePlay(), "Пауза / Старт")
+	case 'n', 'N':
+		c.apply(c.engine.Next(), "Следующий трек")
+	case 'b', 'B':
+		c.apply(c.engine.Prev(), "Предыдущий трек")
+	case 'f', '+', ']':
+		c.apply(c.engine.SeekBy(10), "Перемотка +10с")
+	case 'F':
+		c.apply(c.engine.SeekBy(30), "Перемотка +30с")
+	case 'r', '-', '[':
+		c.apply(c.engine.SeekBy(-10), "Перемотка -10с")
+	case 'R':
+		c.apply(c.engine.SeekBy(-30), "Перемотка -30с")
+	case 's', 'S':
+		c.apply(c.engine.ToggleShuffle(), "Перемешать")
+	case 'l', 'L':
+		c.apply(c.engine.CycleRepeat(), "Повтор")
+	case '0':
+		c.apply(c.engine.Restart(), "С начала")
+	case 'h', '?':
+		fmt.Println("\n[Space/p] пауза  [n] вперёд  [b] назад  [←/→ или r/f] ±10с  [R/F] ±30с  [s] смешать  [l] повтор  [0] сначала  [q] выход")
+	case 'q', 'Q', 3: // q or Ctrl+C
+		if c.onQuit != nil {
+			c.onQuit()
+		}
+		return true
+	}
+	return false
+}
+
+func (c *Controller) handleLineCommand(line string) bool {
+	if line == "" {
+		return false
+	}
+	parts := strings.Fields(line)
+	cmd := strings.ToLower(parts[0])
+
+	switch cmd {
+	case "p", "pause", "play", "toggle":
+		c.apply(c.engine.TogglePlay(), "Пауза / Старт")
+	case "n", "next":
+		c.apply(c.engine.Next(), "Следующий трек")
+	case "b", "prev", "back":
+		c.apply(c.engine.Prev(), "Предыдущий трек")
+	case "+10", "f":
+		c.apply(c.engine.SeekBy(10), "Перемотка +10с")
+	case "-10", "r":
+		c.apply(c.engine.SeekBy(-10), "Перемотка -10с")
+	case "+30":
+		c.apply(c.engine.SeekBy(30), "Перемотка +30с")
+	case "-30":
+		c.apply(c.engine.SeekBy(-30), "Перемотка -30с")
+	case "seek":
+		if len(parts) >= 2 {
+			if sec, err := strconv.ParseFloat(parts[1], 64); err == nil {
+				c.apply(c.engine.Seek(sec), fmt.Sprintf("Перемотка на %.0fс", sec))
+			}
+		}
+	case "s", "shuffle":
+		c.apply(c.engine.ToggleShuffle(), "Перемешать")
+	case "l", "repeat":
+		c.apply(c.engine.CycleRepeat(), "Повтор")
+	case "0", "restart":
+		c.apply(c.engine.Restart(), "С начала")
+	case "status":
+		printStatus(os.Stdout, c.engine.Snapshot(), "Статус")
+	case "q", "quit", "exit":
+		if c.onQuit != nil {
+			c.onQuit()
+		}
+		return true
+	default:
+		fmt.Printf("Неизвестная команда %q. Используйте: p, n, b, +10, -10, s, l, 0, seek <сек>, status, q\n", line)
+	}
+	return false
+}
+
+func (c *Controller) apply(snap player.Snapshot, action string) {
+	if c.broadcaster != nil {
+		c.broadcaster.SetPaused(!snap.Playing)
+	}
+	printStatus(os.Stdout, snap, action)
+}
+
+func printStatus(w io.Writer, snap player.Snapshot, action string) {
+	stateStr := "PLAY"
+	if !snap.Playing {
+		stateStr = "PAUSE"
+	}
+	if snap.Mode == player.ModeSystemAudio {
+		fmt.Fprintf(w, "\r[%s] %s | Системный звук (%s) | Зрителей: %d\n",
+			stateStr, action, snap.SystemAudioDevice, snap.Viewers)
+		return
+	}
+	title := "—"
+	dur := 0.0
+	if snap.CurrentTrack != nil {
+		title = snap.CurrentTrack.Title
+		dur = snap.CurrentTrack.Duration
+	}
+	shuf := "off"
+	if snap.Shuffle {
+		shuf = "ON"
+	}
+	fmt.Fprintf(w, "\r[%s] %s | #%d/%d %s (%s/%s) | shuffle:%s repeat:%s | зрителей:%d\n",
+		stateStr, action, snap.Cursor+1, len(snap.Queue), title,
+		formatSec(snap.Position), formatSec(dur), shuf, snap.Repeat, snap.Viewers)
+}
+
+func formatSec(sec float64) string {
+	if sec <= 0 {
+		return "00:00"
+	}
+	s := int(sec)
+	return fmt.Sprintf("%02d:%02d", s/60, s%60)
+}

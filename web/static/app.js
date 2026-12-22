@@ -1,0 +1,933 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const el = {
+    layout: $("app-layout"),
+    roleBadge: $("role-badge"),
+    navModeLink: $("nav-mode-link"),
+    viewerCount: $("viewer-count"),
+    btnCopyLink: $("btn-copy-link"),
+
+    stage: $("stage"),
+    video: $("video-player"),
+    audio: $("audio-player"),
+    audioStage: $("audio-stage"),
+    visualizer: $("visualizer"),
+    discMonogram: $("disc-monogram"),
+    stageSubtitle: $("stage-subtitle"),
+
+    livePill: $("live-pill"),
+    livePillText: $("live-pill-text"),
+    connectionPill: $("connection-pill"),
+    joinOverlay: $("join-overlay"),
+    btnJoinLive: $("btn-join-live"),
+    pausedBanner: $("paused-banner"),
+
+    btnLocalMute: $("btn-local-mute"),
+    iconVolOn: $("icon-vol-on"),
+    iconVolOff: $("icon-vol-off"),
+    localVolume: $("local-volume"),
+    timeDisplay: $("time-display"),
+    btnResync: $("btn-resync"),
+    btnTheater: $("btn-theater"),
+    btnFullscreen: $("btn-fullscreen"),
+
+    trackTitle: $("track-title"),
+    trackArtist: $("track-artist"),
+    trackKindTag: $("track-kind-tag"),
+    streamUptime: $("stream-uptime"),
+
+    hostAuthCard: $("host-auth-card"),
+    hostAuthForm: $("host-auth-form"),
+    hostTokenInput: $("host-token-input"),
+    hostAuthError: $("host-auth-error"),
+
+    hostControls: $("host-controls"),
+    hostToolbar: $("host-toolbar"),
+    rateSelect: $("rate-select"),
+    scrubRow: $("scrub-row"),
+    hostSeek: $("host-seek"),
+    scrubCurrent: $("scrub-current"),
+    scrubTotal: $("scrub-total"),
+
+    ctrlShuffle: $("ctrl-shuffle"),
+    ctrlRepeat: $("ctrl-repeat"),
+    ctrlRepeatLabel: $("ctrl-repeat-label"),
+    ctrlPrev: $("ctrl-prev"),
+    ctrlBack30: $("ctrl-back-30"),
+    ctrlBack10: $("ctrl-back-10"),
+    ctrlPlayPause: $("ctrl-play-pause"),
+    ctrlIconPlay: $("ctrl-icon-play"),
+    ctrlIconPause: $("ctrl-icon-pause"),
+    ctrlFwd10: $("ctrl-fwd-10"),
+    ctrlFwd30: $("ctrl-fwd-30"),
+    ctrlNext: $("ctrl-next"),
+    ctrlRestart: $("ctrl-restart"),
+
+    queueHeading: $("queue-heading"),
+    queueSummary: $("queue-summary"),
+    queueBadges: $("queue-badges"),
+    queueSearchWrap: $("queue-search-wrap"),
+    queueSearch: $("queue-search"),
+    queueList: $("queue-list"),
+    sysaudioInfo: $("sysaudio-info"),
+    sysDeviceName: $("sys-device-name"),
+
+    toast: $("live-status"),
+  };
+
+  const isControlRoute = window.location.pathname.startsWith("/control");
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryToken = urlParams.get("token") || "";
+
+  let isHost = false;
+  let hasFFmpeg = false;
+  let lanUrls = [];
+  let state = null;
+  let serverOffsetMs = 0;
+  let currentTrackID = null;
+  let currentMode = null;
+  let userUnlocked = false;
+  let isScrubbing = false;
+  let queueFilter = "";
+  let toastTimer = null;
+
+  // Audio visualizer state
+  let audioCtx = null;
+  let analyser = null;
+  let analyserData = null;
+  let wiredMediaElements = new WeakSet();
+  let visPhase = 0;
+
+  function syncSliderCSS(slider) {
+    slider.style.setProperty("--attr-min", slider.min || "0");
+    slider.style.setProperty("--attr-max", slider.max || "100");
+    slider.style.setProperty("--control-value", slider.value);
+  }
+
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.add("visible");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.remove("visible"), 2600);
+  }
+
+  function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(s).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function activeMediaEl() {
+    if (state && state.mode === "media" && state.currentTrack && state.currentTrack.kind === "video") {
+      return el.video;
+    }
+    return el.audio;
+  }
+
+  function expectedPosition() {
+    if (!state) return 0;
+    if (state.mode !== "media") return 0;
+    let pos = state.position || 0;
+    if (state.playing) {
+      const nowServerMs = Date.now() + serverOffsetMs;
+      const elapsedSec = Math.max(0, (nowServerMs - state.serverTimeMs) / 1000);
+      pos += elapsedSec * (state.rate || 1);
+    }
+    if (state.currentTrack && state.currentTrack.duration > 0) {
+      pos = Math.min(pos, state.currentTrack.duration);
+    }
+    return Math.max(0, pos);
+  }
+
+  function applyLocalVolume() {
+    const vol = Number(el.localVolume.value) / 100;
+    const muted = el.btnLocalMute.getAttribute("aria-pressed") === "true";
+    el.audio.volume = vol;
+    el.video.volume = vol;
+    el.audio.muted = muted;
+    el.video.muted = muted;
+    el.iconVolOn.hidden = muted || vol === 0;
+    el.iconVolOff.hidden = !(muted || vol === 0);
+    el.localVolume.setAttribute("aria-valuetext", muted ? "Без звука" : `${el.localVolume.value}%`);
+    syncSliderCSS(el.localVolume);
+  }
+
+  function ensureAudioContext(mediaEl) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) {
+        audioCtx = new AC();
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 128;
+        analyser.smoothingTimeConstant = 0.82;
+        analyserData = new Uint8Array(analyser.frequencyBinCount);
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      if (!wiredMediaElements.has(mediaEl)) {
+        const src = audioCtx.createMediaElementSource(mediaEl);
+        src.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        wiredMediaElements.add(mediaEl);
+      }
+    } catch {
+      // Fallback visualizer runs cleanly if Web Audio is restricted (e.g. HLS on iOS Safari)
+    }
+  }
+
+  async function tryPlay(mediaEl) {
+    try {
+      await mediaEl.play();
+      userUnlocked = true;
+      el.joinOverlay.hidden = true;
+    } catch {
+      el.joinOverlay.hidden = false;
+    }
+  }
+
+  function makeMonogram(title) {
+    const words = (title || "LS").replace(/[^\p{L}\p{N}\s]/gu, "").trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
+    return (words[0] || "LS").slice(0, 2).toUpperCase();
+  }
+
+  function setupSystemAudioStream() {
+    el.video.pause();
+    el.video.removeAttribute("src");
+    el.video.hidden = true;
+    el.audioStage.hidden = false;
+    el.stage.dataset.kind = "audio";
+
+    // iOS Safari natively prefers HLS for live audio streams
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const canNativeHLS = el.audio.canPlayType("application/vnd.apple.mpegurl") !== "";
+    const targetURL = (isIOS && canNativeHLS && state.hlsReady)
+      ? "/stream/hls/live.m3u8"
+      : "/stream/live.mp3";
+
+    if (!el.audio.dataset.streamUrl || el.audio.dataset.streamUrl !== targetURL) {
+      el.audio.dataset.streamUrl = targetURL;
+      el.audio.src = targetURL + "?t=" + Date.now();
+      el.audio.load();
+    }
+
+    if (state.playing) {
+      tryPlay(el.audio);
+    } else {
+      el.audio.pause();
+    }
+  }
+
+  function syncMediaPlayback(forceResync = false) {
+    if (!state) return;
+
+    if (state.mode === "system-audio") {
+      setupSystemAudioStream();
+      return;
+    }
+
+    const track = state.currentTrack;
+    if (!track) {
+      el.audio.pause();
+      el.video.pause();
+      return;
+    }
+
+    const isVideo = track.kind === "video";
+    const active = isVideo ? el.video : el.audio;
+    const inactive = isVideo ? el.audio : el.video;
+
+    inactive.pause();
+    if (inactive.getAttribute("src")) {
+      inactive.removeAttribute("src");
+      inactive.load();
+    }
+
+    el.video.hidden = !isVideo;
+    el.audioStage.hidden = isVideo;
+    el.stage.dataset.kind = track.kind;
+
+    const targetPos = expectedPosition();
+    const needsTranscode = (track.needsTranscode || state.transcodeEnabled) && hasFFmpeg;
+    const trackChanged = currentTrackID !== track.id || currentMode !== state.mode;
+
+    if (trackChanged || (needsTranscode && forceResync)) {
+      currentTrackID = track.id;
+      currentMode = state.mode;
+      const srcUrl = needsTranscode
+        ? `/api/media/${track.id}?transcode=1&start=${targetPos.toFixed(1)}&v=${state.version}`
+        : `/api/media/${track.id}`;
+      active.dataset.transcoded = needsTranscode ? "1" : "0";
+      active.dataset.transcodeOffset = needsTranscode ? String(targetPos) : "0";
+      active.src = srcUrl;
+      active.load();
+
+      if (!needsTranscode) {
+        const seekOnceReady = () => {
+          if (Number.isFinite(active.duration) && active.duration > 0) {
+            reportDuration(track.id, active.duration);
+          }
+          const target = expectedPosition();
+          if (target > 0.4 && (!Number.isFinite(active.duration) || target < active.duration - 0.5)) {
+            try { active.currentTime = target; } catch {}
+          }
+        };
+        active.addEventListener("loadedmetadata", seekOnceReady, { once: true });
+      }
+    } else if (!needsTranscode) {
+      const drift = Math.abs((active.currentTime || 0) - targetPos);
+      if (forceResync || drift > 1.35) {
+        if (active.readyState >= 1) {
+          try { active.currentTime = targetPos; } catch {}
+        }
+      }
+    }
+
+    const targetRate = state.rate || 1;
+    if (Math.abs(active.playbackRate - targetRate) > 0.01) {
+      active.playbackRate = targetRate;
+    }
+
+    if (state.playing) {
+      if (active.paused) {
+        tryPlay(active);
+      }
+    } else {
+      if (!active.paused) {
+        active.pause();
+      }
+      el.joinOverlay.hidden = true;
+    }
+  }
+
+  function reportDuration(trackId, duration) {
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    fetch("/api/client/metadata", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trackId, duration }),
+    }).catch(() => {});
+  }
+
+  function reportEnded(trackId) {
+    fetch("/api/client/metadata", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trackId, ended: true }),
+    }).catch(() => {});
+  }
+
+  function renderUI() {
+    if (!state) return;
+
+    el.viewerCount.textContent = String(state.viewers || 0);
+    el.stage.dataset.playing = state.playing ? "true" : "false";
+    el.pausedBanner.hidden = state.playing;
+
+    if (state.mode === "system-audio") {
+      el.trackTitle.textContent = state.streamTitle || "Системный звук";
+      el.trackArtist.textContent = state.systemAudioDevice || "Захват системного аудио";
+      el.trackKindTag.textContent = "SYSTEM AUDIO";
+      el.discMonogram.textContent = "LIVE";
+      el.stageSubtitle.textContent = state.systemAudioDevice || "Прямая трансляция звука с хоста";
+      el.scrubRow.hidden = true;
+      el.queueHeading.textContent = "Прямой поток";
+      el.queueSummary.textContent = "Режим системного звука";
+      el.queueSearchWrap.hidden = true;
+      el.queueList.hidden = true;
+      el.sysaudioInfo.hidden = false;
+      el.sysDeviceName.textContent = state.systemAudioDevice || "По умолчанию";
+      setMediaControlAvailability(false);
+    } else {
+      const track = state.currentTrack;
+      el.scrubRow.hidden = false;
+      el.queueHeading.textContent = "Очередь эфира";
+      el.queueSearchWrap.hidden = false;
+      el.queueList.hidden = false;
+      el.sysaudioInfo.hidden = true;
+      setMediaControlAvailability(true);
+
+      if (track) {
+        el.trackTitle.textContent = track.title;
+        el.trackArtist.textContent = [track.artist, track.album].filter(Boolean).join(" • ");
+        el.trackKindTag.textContent = track.kind === "video" ? "VIDEO" : "AUDIO";
+        el.discMonogram.textContent = makeMonogram(track.title);
+        el.stageSubtitle.textContent = track.artist || track.fileName;
+      } else {
+        el.trackTitle.textContent = "Плейлист пуст";
+        el.trackArtist.textContent = "";
+        el.trackKindTag.textContent = "EMPTY";
+      }
+      renderQueue();
+    }
+
+    // Host control state
+    el.ctrlIconPlay.hidden = state.playing;
+    el.ctrlIconPause.hidden = !state.playing;
+    el.ctrlShuffle.setAttribute("aria-pressed", state.shuffle ? "true" : "false");
+
+    const repeatLabels = { off: "Повтор: выкл", all: "Повтор: все", one: "Повтор: 1" };
+    el.ctrlRepeatLabel.textContent = repeatLabels[state.repeat] || "Повтор";
+    el.ctrlRepeat.setAttribute("aria-pressed", state.repeat !== "off" ? "true" : "false");
+    el.rateSelect.value = String(state.rate || 1);
+
+    // Queue badges
+    el.queueBadges.innerHTML = "";
+    if (state.shuffle) {
+      const b = document.createElement("span");
+      b.className = "q-badge";
+      b.textContent = "SHUFFLE";
+      el.queueBadges.append(b);
+    }
+    if (state.repeat === "one") {
+      const b = document.createElement("span");
+      b.className = "q-badge";
+      b.textContent = "REPEAT 1";
+      el.queueBadges.append(b);
+    } else if (state.repeat === "all") {
+      const b = document.createElement("span");
+      b.className = "q-badge";
+      b.textContent = "REPEAT ALL";
+      el.queueBadges.append(b);
+    }
+
+    updateClockDisplays();
+  }
+
+  function setMediaControlAvailability(enabled) {
+    const ids = [
+      el.ctrlShuffle, el.ctrlRepeat, el.ctrlPrev, el.ctrlBack30,
+      el.ctrlBack10, el.ctrlFwd10, el.ctrlFwd30, el.ctrlNext, el.ctrlRestart,
+    ];
+    for (const btn of ids) {
+      btn.setAttribute("aria-disabled", enabled ? "false" : "true");
+      btn.style.opacity = enabled ? "1" : "0.4";
+    }
+    el.rateSelect.disabled = !enabled;
+  }
+
+  function renderQueue() {
+    if (!state || !Array.isArray(state.queue)) return;
+    const total = state.queue.length;
+    const posNum = total > 0 ? state.cursor + 1 : 0;
+    el.queueSummary.textContent = `Трек ${posNum} из ${total}`;
+
+    const q = queueFilter.trim().toLowerCase();
+    const frag = document.createDocumentFragment();
+
+    state.queue.forEach((item, idx) => {
+      if (q) {
+        const hay = `${item.title} ${item.artist || ""} ${item.fileName}`.toLowerCase();
+        if (!hay.includes(q)) return;
+      }
+
+      const isActive = state.currentTrack && item.id === state.currentTrack.id;
+      const canClick = isHost && isControlRoute;
+      const node = document.createElement(canClick ? "button" : "div");
+      if (canClick) node.type = "button";
+      node.className = `queue-item${isActive ? " active" : ""}${canClick ? " clickable" : ""}`;
+      node.setAttribute("role", "listitem");
+
+      const idxSpan = document.createElement("span");
+      idxSpan.className = "queue-idx tabular";
+      idxSpan.textContent = isActive ? "▶" : String(idx + 1);
+
+      const textWrap = document.createElement("span");
+      textWrap.className = "queue-text";
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "queue-item-title";
+      titleSpan.textContent = item.title;
+
+      const subSpan = document.createElement("span");
+      subSpan.className = "queue-item-sub";
+      subSpan.textContent = item.artist || (item.kind === "video" ? "Видео" : "Аудио");
+
+      textWrap.append(titleSpan, subSpan);
+
+      const durSpan = document.createElement("span");
+      durSpan.className = "queue-dur tabular";
+      durSpan.textContent = item.duration > 0 ? formatTime(item.duration) : "--:--";
+
+      node.append(idxSpan, textWrap, durSpan);
+
+      if (canClick) {
+        node.addEventListener("click", () => sendControl("select", { trackId: item.id }));
+      }
+      frag.append(node);
+    });
+
+    el.queueList.innerHTML = "";
+    el.queueList.append(frag);
+  }
+
+  function updateClockDisplays() {
+    if (!state) return;
+
+    const uptimeSec = Math.max(0, (Date.now() + serverOffsetMs - state.startedAtMs) / 1000);
+    el.streamUptime.textContent = `В эфире ${formatTime(uptimeSec)}`;
+
+    if (state.mode === "system-audio") {
+      el.timeDisplay.textContent = state.playing ? "LIVE" : "ПАУЗА";
+      el.livePill.dataset.state = state.playing ? "live" : "paused";
+      el.livePillText.textContent = state.playing ? "В ЭФИРЕ" : "ПАУЗА";
+      return;
+    }
+
+    const pos = expectedPosition();
+    const active = activeMediaEl();
+    const dur = (state.currentTrack && state.currentTrack.duration > 0)
+      ? state.currentTrack.duration
+      : (Number.isFinite(active.duration) && active.duration > 0 ? active.duration : 0);
+
+    el.timeDisplay.textContent = dur > 0
+      ? `${formatTime(pos)} / ${formatTime(dur)}`
+      : formatTime(pos);
+
+    if (!isScrubbing) {
+      el.hostSeek.max = String(dur > 0 ? dur : Math.max(100, pos));
+      el.hostSeek.value = String(pos);
+      syncSliderCSS(el.hostSeek);
+      el.scrubCurrent.textContent = formatTime(pos);
+      el.scrubTotal.textContent = dur > 0 ? formatTime(dur) : "--:--";
+    }
+
+    if (!state.playing) {
+      el.livePill.dataset.state = "paused";
+      el.livePillText.textContent = "ПАУЗА";
+    } else {
+      const drift = active.dataset.transcoded === "1" ? 0 : Math.abs((active.currentTime || 0) - pos);
+      if (drift > 2.5 && !active.paused) {
+        el.livePill.dataset.state = "behind";
+        el.livePillText.textContent = "ВЕРНУТЬСЯ В ЭФИР";
+      } else {
+        el.livePill.dataset.state = "live";
+        el.livePillText.textContent = "В ЭФИРЕ";
+      }
+    }
+  }
+
+  async function sendControl(action, extra = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (queryToken) headers["X-Control-Token"] = queryToken;
+    try {
+      const res = await fetch("/api/control/action", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action, ...extra }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Нет доступа к управлению");
+        return;
+      }
+      const next = await res.json();
+      applySnapshot(next);
+    } catch {
+      showToast("Ошибка связи с сервером");
+    }
+  }
+
+  function applySnapshot(snap) {
+    serverOffsetMs = snap.serverTimeMs - Date.now();
+    state = snap;
+    renderUI();
+    syncMediaPlayback(false);
+  }
+
+  function connectSSE() {
+    const roleParam = (isControlRoute && isHost) ? "?role=host" : "";
+    const es = new EventSource("/api/events" + roleParam);
+
+    es.addEventListener("open", () => {
+      el.connectionPill.hidden = true;
+    });
+
+    es.addEventListener("state", (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        applySnapshot(snap);
+      } catch {}
+    });
+
+    es.addEventListener("error", () => {
+      el.connectionPill.hidden = false;
+    });
+  }
+
+  function setupToolbarFallback() {
+    const bar = el.hostToolbar;
+    if (!bar || "focusGroup" in HTMLElement.prototype) return;
+    const items = Array.from(bar.querySelectorAll("button"));
+    if (!items.length) return;
+
+    items.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
+    bar.addEventListener("focusin", ({ target }) => {
+      if (items.includes(target)) {
+        items.forEach((b) => { b.tabIndex = b === target ? 0 : -1; });
+      }
+    });
+    bar.addEventListener("keydown", (e) => {
+      const idx = items.indexOf(document.activeElement);
+      if (idx === -1) return;
+      const rtl = getComputedStyle(bar).direction === "rtl";
+      const step = e.key === "ArrowRight" ? (rtl ? -1 : 1)
+        : e.key === "ArrowLeft" ? (rtl ? 1 : -1)
+        : 0;
+      if (step !== 0) {
+        e.preventDefault();
+        const next = (idx + step + items.length) % items.length;
+        items[next].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      }
+    });
+  }
+
+  function drawVisualizer() {
+    const canvas = el.visualizer;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const isPlaying = Boolean(state && state.playing);
+      const bars = 48;
+      const gap = 4;
+      const barW = Math.max(2, (w - gap * (bars + 1)) / bars);
+      const baseY = h * 0.86;
+      const maxBarH = h * 0.42;
+
+      let hasLiveFreq = false;
+      if (analyser && analyserData && isPlaying) {
+        analyser.getByteFrequencyData(analyserData);
+        for (let i = 0; i < analyserData.length; i++) {
+          if (analyserData[i] > 2) {
+            hasLiveFreq = true;
+            break;
+          }
+        }
+      }
+
+      if (isPlaying) visPhase += 0.06;
+
+      for (let i = 0; i < bars; i++) {
+        let energy = 0.05;
+        if (hasLiveFreq) {
+          const bin = Math.min(analyserData.length - 1, Math.floor((i / bars) * (analyserData.length * 0.85)));
+          energy = analyserData[bin] / 255;
+        } else if (isPlaying) {
+          const wave = Math.sin(visPhase + i * 0.34) * 0.35 + Math.cos(visPhase * 0.7 - i * 0.19) * 0.25 + 0.45;
+          const centerWeight = 1 - Math.abs((i / (bars - 1)) * 2 - 1) * 0.55;
+          energy = Math.max(0.08, wave * centerWeight * 0.72);
+        }
+
+        const bh = Math.max(4, energy * maxBarH);
+        const x = gap + i * (barW + gap);
+        const y = baseY - bh;
+
+        ctx.fillStyle = isPlaying
+          ? `rgba(255, 59, 48, ${(0.18 + energy * 0.52).toFixed(2)})`
+          : "rgba(155, 163, 176, 0.14)";
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, bh, 3);
+        ctx.fill();
+      }
+    }
+    requestAnimationFrame(drawVisualizer);
+  }
+
+  function wireEvents() {
+    el.btnJoinLive.addEventListener("click", () => {
+      const active = activeMediaEl();
+      if (state && state.mode !== "system-audio") {
+        ensureAudioContext(active);
+      }
+      userUnlocked = true;
+      el.joinOverlay.hidden = true;
+      syncMediaPlayback(true);
+      tryPlay(active);
+    });
+
+    el.btnLocalMute.addEventListener("click", () => {
+      const next = el.btnLocalMute.getAttribute("aria-pressed") !== "true";
+      el.btnLocalMute.setAttribute("aria-pressed", next ? "true" : "false");
+      applyLocalVolume();
+    });
+
+    el.localVolume.addEventListener("input", () => {
+      if (Number(el.localVolume.value) > 0 && el.btnLocalMute.getAttribute("aria-pressed") === "true") {
+        el.btnLocalMute.setAttribute("aria-pressed", "false");
+      }
+      applyLocalVolume();
+    });
+
+    el.btnResync.addEventListener("click", () => {
+      syncMediaPlayback(true);
+      showToast("Синхронизировано с эфиром");
+    });
+
+    el.livePill.addEventListener("click", () => {
+      syncMediaPlayback(true);
+      showToast("Переход в прямой эфир");
+    });
+
+    el.btnTheater.addEventListener("click", () => {
+      const active = el.layout.classList.toggle("theater");
+      el.btnTheater.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+
+    el.btnFullscreen.addEventListener("click", () => {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      } else if (el.stage.requestFullscreen) {
+        el.stage.requestFullscreen().catch(() => {});
+      } else if (el.video.webkitEnterFullscreen && !el.video.hidden) {
+        el.video.webkitEnterFullscreen();
+      }
+    });
+
+    el.btnCopyLink.addEventListener("click", async () => {
+      const shareUrl = (lanUrls.length > 0 && (location.hostname === "localhost" || location.hostname === "127.0.0.1"))
+        ? lanUrls[0]
+        : window.location.origin + "/";
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        showToast(`Ссылка скопирована: ${shareUrl}`);
+      } catch {
+        showToast(`Адрес эфира: ${shareUrl}`);
+      }
+    });
+
+    // Media element listeners
+    [el.audio, el.video].forEach((m) => {
+      m.addEventListener("play", () => {
+        if (state && state.mode !== "system-audio") {
+          ensureAudioContext(m);
+        }
+      });
+      m.addEventListener("ended", () => {
+        if (state && state.mode === "media" && state.currentTrack) {
+          reportEnded(state.currentTrack.id);
+        }
+      });
+    });
+
+    // Host controls
+    el.ctrlPlayPause.addEventListener("click", () => sendControl("toggle"));
+    el.ctrlNext.addEventListener("click", () => {
+      if (el.ctrlNext.getAttribute("aria-disabled") === "true") return;
+      sendControl("next");
+    });
+    el.ctrlPrev.addEventListener("click", () => {
+      if (el.ctrlPrev.getAttribute("aria-disabled") === "true") return;
+      sendControl("prev");
+    });
+    el.ctrlBack10.addEventListener("click", () => {
+      if (el.ctrlBack10.getAttribute("aria-disabled") === "true") return;
+      sendControl("seek_by", { delta: -10 });
+    });
+    el.ctrlBack30.addEventListener("click", () => {
+      if (el.ctrlBack30.getAttribute("aria-disabled") === "true") return;
+      sendControl("seek_by", { delta: -30 });
+    });
+    el.ctrlFwd10.addEventListener("click", () => {
+      if (el.ctrlFwd10.getAttribute("aria-disabled") === "true") return;
+      sendControl("seek_by", { delta: 10 });
+    });
+    el.ctrlFwd30.addEventListener("click", () => {
+      if (el.ctrlFwd30.getAttribute("aria-disabled") === "true") return;
+      sendControl("seek_by", { delta: 30 });
+    });
+    el.ctrlShuffle.addEventListener("click", () => {
+      if (el.ctrlShuffle.getAttribute("aria-disabled") === "true") return;
+      sendControl("shuffle");
+    });
+    el.ctrlRepeat.addEventListener("click", () => {
+      if (el.ctrlRepeat.getAttribute("aria-disabled") === "true") return;
+      sendControl("repeat");
+    });
+    el.ctrlRestart.addEventListener("click", () => {
+      if (el.ctrlRestart.getAttribute("aria-disabled") === "true") return;
+      sendControl("restart");
+    });
+    el.rateSelect.addEventListener("change", () => {
+      sendControl("rate", { rate: Number(el.rateSelect.value) });
+    });
+
+    el.hostSeek.addEventListener("input", () => {
+      isScrubbing = true;
+      syncSliderCSS(el.hostSeek);
+      el.scrubCurrent.textContent = formatTime(Number(el.hostSeek.value));
+    });
+    el.hostSeek.addEventListener("change", () => {
+      const target = Number(el.hostSeek.value);
+      isScrubbing = false;
+      sendControl("seek", { position: target });
+    });
+
+    el.queueSearch.addEventListener("input", () => {
+      queueFilter = el.queueSearch.value;
+      renderQueue();
+    });
+
+    el.hostAuthForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      el.hostAuthError.hidden = true;
+      const token = el.hostTokenInput.value.trim();
+      if (!token) return;
+      try {
+        const res = await fetch("/api/control/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          el.hostAuthError.textContent = data.error || "Неверный токен";
+          el.hostAuthError.hidden = false;
+          return;
+        }
+        isHost = true;
+        updateHostVisibility();
+        renderUI();
+        showToast("Пульт управления разблокирован");
+      } catch {
+        el.hostAuthError.textContent = "Ошибка сети";
+        el.hostAuthError.hidden = false;
+      }
+    });
+
+    // Host keyboard shortcuts when on /control
+    document.addEventListener("keydown", (e) => {
+      if (!isHost || !isControlRoute) return;
+      if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      switch (e.key) {
+        case " ":
+        case "k":
+        case "K":
+          e.preventDefault();
+          sendControl("toggle");
+          break;
+        case "ArrowRight":
+          if (!el.hostToolbar.contains(document.activeElement)) {
+            e.preventDefault();
+            sendControl("seek_by", { delta: 10 });
+          }
+          break;
+        case "ArrowLeft":
+          if (!el.hostToolbar.contains(document.activeElement)) {
+            e.preventDefault();
+            sendControl("seek_by", { delta: -10 });
+          }
+          break;
+        case "n":
+        case "N":
+          e.preventDefault();
+          sendControl("next");
+          break;
+        case "b":
+        case "B":
+          e.preventDefault();
+          sendControl("prev");
+          break;
+        case "s":
+        case "S":
+          e.preventDefault();
+          sendControl("shuffle");
+          break;
+        case "l":
+        case "L":
+          e.preventDefault();
+          sendControl("repeat");
+          break;
+        case "0":
+          e.preventDefault();
+          sendControl("restart");
+          break;
+      }
+    });
+  }
+
+  function updateHostVisibility() {
+    if (isControlRoute) {
+      el.roleBadge.hidden = false;
+      el.navModeLink.hidden = false;
+      el.navModeLink.href = "/";
+      el.navModeLink.textContent = "Режим зрителя";
+      el.hostControls.hidden = !isHost;
+      el.hostAuthCard.hidden = isHost;
+      document.title = "LANStream — Пульт хоста";
+    } else {
+      el.roleBadge.hidden = true;
+      el.hostControls.hidden = true;
+      el.hostAuthCard.hidden = true;
+      if (isHost) {
+        el.navModeLink.hidden = false;
+        el.navModeLink.href = "/control";
+        el.navModeLink.textContent = "Пульт хоста";
+      } else {
+        el.navModeLink.hidden = true;
+      }
+      document.title = "LANStream — Прямой эфир";
+    }
+  }
+
+  async function init() {
+    applyLocalVolume();
+    syncSliderCSS(el.hostSeek);
+    setupToolbarFallback();
+    wireEvents();
+
+    try {
+      const whoUrl = queryToken ? `/api/whoami?token=${encodeURIComponent(queryToken)}` : "/api/whoami";
+      const res = await fetch(whoUrl);
+      if (res.ok) {
+        const info = await res.json();
+        isHost = Boolean(info.isHost);
+        hasFFmpeg = Boolean(info.hasFFmpeg);
+        lanUrls = Array.isArray(info.lanUrls) ? info.lanUrls : [];
+      }
+    } catch {}
+
+    updateHostVisibility();
+    connectSSE();
+
+    setInterval(updateClockDisplays, 500);
+    setInterval(() => {
+      if (state && state.playing && state.mode === "media" && userUnlocked) {
+        syncMediaPlayback(false);
+      }
+    }, 3000);
+
+    requestAnimationFrame(drawVisualizer);
+  }
+
+  init();
+})();

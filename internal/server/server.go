@@ -1,0 +1,474 @@
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"lanstream/internal/media"
+	"lanstream/internal/player"
+	"lanstream/internal/sysaudio"
+)
+
+const tokenCookieName = "lanstream_host_token"
+
+// Config holds HTTP server settings.
+type Config struct {
+	Engine                *player.Engine
+	Broadcaster           *sysaudio.Broadcaster
+	StaticFS              fs.FS
+	HostToken             string
+	AllowLocalhostControl bool
+	ForceTranscode        bool
+	Port                  int
+}
+
+// Server exposes the viewer UI, host studio, SSE state stream, and media endpoints.
+type Server struct {
+	cfg        Config
+	mux        *http.ServeMux
+	hasFFmpeg  bool
+	fileServer http.Handler
+}
+
+// New creates a configured HTTP streaming server.
+func New(cfg Config) *Server {
+	s := &Server{
+		cfg:        cfg,
+		mux:        http.NewServeMux(),
+		hasFFmpeg:  sysaudio.HasFFmpeg(),
+		fileServer: http.FileServer(http.FS(cfg.StaticFS)),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/", s.handleIndex)
+	s.mux.HandleFunc("/control", s.handleControlPage)
+	s.mux.Handle("/assets/", http.StripPrefix("/assets/", s.fileServer))
+
+	s.mux.HandleFunc("/api/whoami", s.handleWhoAmI)
+	s.mux.HandleFunc("/api/state", s.handleState)
+	s.mux.HandleFunc("/api/events", s.handleEvents)
+	s.mux.HandleFunc("/api/media/", s.handleMedia)
+	s.mux.HandleFunc("/api/client/metadata", s.handleClientMetadata)
+	s.mux.HandleFunc("/api/control/auth", s.handleControlAuth)
+	s.mux.HandleFunc("/api/control/action", s.handleControlAction)
+
+	s.mux.HandleFunc("/stream/live.mp3", s.handleLiveMP3)
+	s.mux.HandleFunc("/stream/hls/", s.handleLiveHLS)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	s.serveEmbeddedHTML(w, "index.html")
+}
+
+func (s *Server) handleControlPage(w http.ResponseWriter, r *http.Request) {
+	// If valid token passed in query string, store as HttpOnly cookie for smooth API calls
+	if qToken := r.URL.Query().Get("token"); qToken != "" && s.validToken(qToken) {
+		http.SetCookie(w, &http.Cookie{
+			Name:     tokenCookieName,
+			Value:    qToken,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   86400 * 7,
+		})
+	}
+	s.serveEmbeddedHTML(w, "index.html")
+}
+
+func (s *Server) serveEmbeddedHTML(w http.ResponseWriter, name string) {
+	data, err := fs.ReadFile(s.cfg.StaticFS, name)
+	if err != nil {
+		http.Error(w, "UI assets not found", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) validToken(candidate string) bool {
+	if s.cfg.HostToken == "" || candidate == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.cfg.HostToken)) == 1
+}
+
+func (s *Server) isHostAuthorized(r *http.Request) bool {
+	if s.validToken(r.Header.Get("X-Control-Token")) {
+		return true
+	}
+	if s.validToken(r.URL.Query().Get("token")) {
+		return true
+	}
+	if c, err := r.Cookie(tokenCookieName); err == nil && s.validToken(c.Value) {
+		return true
+	}
+	if s.cfg.AllowLocalhostControl && IsLoopbackRemoteAddr(r.RemoteAddr) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
+	isHost := s.isHostAuthorized(r)
+	resp := map[string]any{
+		"isHost":    isHost,
+		"hasFFmpeg": s.hasFFmpeg,
+		"lanUrls":   FormatLANURLs(s.cfg.Port),
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.cfg.Engine.Snapshot())
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	isHostRole := r.URL.Query().Get("role") == "host" && s.isHostAuthorized(r)
+	if !isHostRole {
+		s.cfg.Engine.AddViewer()
+		defer s.cfg.Engine.RemoveViewer()
+	}
+
+	ch := s.cfg.Engine.Subscribe()
+	defer s.cfg.Engine.Unsubscribe(ch)
+
+	sendSnap := func(snap player.Snapshot) bool {
+		payload, err := json.Marshal(snap)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if !sendSnap(s.cfg.Engine.Snapshot()) {
+		return
+	}
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case snap, ok := <-ch:
+			if !ok {
+				return
+			}
+			if !sendSnap(snap) {
+				return
+			}
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	idStr := strings.TrimPrefix(r.URL.Path, "/api/media/")
+	idStr = strings.Trim(idStr, "/")
+	id, err := strconv.Atoi(idStr)
+	if err != nil {
+		http.Error(w, "invalid track id", http.StatusBadRequest)
+		return
+	}
+
+	track, ok := s.cfg.Engine.TrackByID(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	wantTranscode := (track.NeedsTranscode || s.cfg.ForceTranscode || r.URL.Query().Get("transcode") == "1") && s.hasFFmpeg
+	if wantTranscode {
+		startSec, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
+		if startSec < 0 {
+			startSec = 0
+		}
+		s.streamTranscodedTrack(w, r, track, startSec)
+		return
+	}
+
+	f, err := os.Open(track.Path)
+	if err != nil {
+		http.Error(w, "failed to open media file", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		http.Error(w, "failed to stat media file", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", track.MimeType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, track.FileName, info.ModTime(), f)
+}
+
+func (s *Server) streamTranscodedTrack(w http.ResponseWriter, r *http.Request, track media.Track, startSec float64) {
+	ctx := r.Context()
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if startSec > 0.5 {
+		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec))
+	}
+	args = append(args, "-i", track.Path)
+
+	if track.Kind == media.KindVideo {
+		args = append(args,
+			"-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+			"-c:a", "aac", "-b:a", "160k",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4", "pipe:1",
+		)
+		w.Header().Set("Content-Type", "video/mp4")
+	} else {
+		args = append(args,
+			"-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+			"-f", "mp3", "pipe:1",
+		)
+		w.Header().Set("Content-Type", "audio/mpeg")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		http.Error(w, "transcode pipe error", http.StatusInternalServerError)
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		http.Error(w, "failed to launch ffmpeg transcode", http.StatusInternalServerError)
+		return
+	}
+
+	_, _ = io.Copy(w, stdout)
+	_ = cmd.Wait()
+}
+
+func (s *Server) handleLiveMP3(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Broadcaster == nil {
+		http.Error(w, "system audio stream is not active", http.StatusNotFound)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := s.cfg.Broadcaster.Subscribe()
+	defer s.cfg.Broadcaster.Unsubscribe(ch)
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case chunk, ok := <-ch:
+			if !ok {
+				return
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleLiveHLS(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Broadcaster == nil {
+		http.NotFound(w, r)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/stream/hls/")
+	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+		http.Error(w, "invalid hls path", http.StatusBadRequest)
+		return
+	}
+	fullPath := filepath.Join(s.cfg.Broadcaster.HLSDir(), name)
+	if strings.HasSuffix(name, ".m3u8") {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	} else if strings.HasSuffix(name, ".ts") {
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Cache-Control", "public, max-age=10")
+	}
+	http.ServeFile(w, r, fullPath)
+}
+
+func (s *Server) handleClientMetadata(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var payload struct {
+		TrackID  int     `json:"trackId"`
+		Duration float64 `json:"duration"`
+		Ended    bool    `json:"ended"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if payload.Duration > 0 {
+		s.cfg.Engine.ReportTrackDuration(payload.TrackID, payload.Duration)
+	}
+	if payload.Ended {
+		s.cfg.Engine.ReportTrackEnded(payload.TrackID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleControlAuth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var payload struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if !s.validToken(strings.TrimSpace(payload.Token)) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Неверный токен управления"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     tokenCookieName,
+		Value:    strings.TrimSpace(payload.Token),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   86400 * 7,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isHost": true})
+}
+
+func (s *Server) handleControlAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.isHostAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Управление доступно только хосту сервера"})
+		return
+	}
+
+	var req struct {
+		Action   string  `json:"action"`
+		Position float64 `json:"position"`
+		Delta    float64 `json:"delta"`
+		TrackID  int     `json:"trackId"`
+		Enabled  *bool   `json:"enabled"`
+		Mode     string  `json:"mode"`
+		Rate     float64 `json:"rate"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+
+	var snap player.Snapshot
+	switch req.Action {
+	case "play":
+		snap = s.cfg.Engine.Play()
+	case "pause":
+		snap = s.cfg.Engine.Pause()
+	case "toggle":
+		snap = s.cfg.Engine.TogglePlay()
+	case "next":
+		snap = s.cfg.Engine.Next()
+	case "prev":
+		snap = s.cfg.Engine.Prev()
+	case "restart":
+		snap = s.cfg.Engine.Restart()
+	case "seek":
+		snap = s.cfg.Engine.Seek(req.Position)
+	case "seek_by":
+		snap = s.cfg.Engine.SeekBy(req.Delta)
+	case "select":
+		snap = s.cfg.Engine.SelectTrack(req.TrackID)
+	case "shuffle":
+		if req.Enabled != nil {
+			snap = s.cfg.Engine.SetShuffle(*req.Enabled)
+		} else {
+			snap = s.cfg.Engine.ToggleShuffle()
+		}
+	case "repeat":
+		if req.Mode != "" {
+			snap = s.cfg.Engine.SetRepeat(player.RepeatMode(req.Mode))
+		} else {
+			snap = s.cfg.Engine.CycleRepeat()
+		}
+	case "rate":
+		snap = s.cfg.Engine.SetRate(req.Rate)
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
+		return
+	}
+
+	if s.cfg.Broadcaster != nil {
+		s.cfg.Broadcaster.SetPaused(!snap.Playing)
+	}
+
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
