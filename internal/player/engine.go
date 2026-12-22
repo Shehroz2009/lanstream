@@ -66,6 +66,10 @@ type Engine struct {
 	shuffle           bool
 	repeat            RepeatMode
 	viewers           int
+	viewerMap         map[string]*viewerRecord
+	grantedClients    map[string]bool
+	nextViewerID      int
+	viewerVersion     uint64
 	version           uint64
 	transcodeEnabled  bool
 	hlsReady          bool
@@ -123,6 +127,8 @@ func NewEngine(cfg Config) *Engine {
 		rate:              1.0,
 		shuffle:           false,
 		repeat:            cfg.Repeat,
+		viewerMap:         make(map[string]*viewerRecord),
+		grantedClients:    make(map[string]bool),
 		transcodeEnabled:  cfg.TranscodeEnabled,
 		rng:               rand.New(rand.NewSource(now.UnixNano())),
 		subs:              make(map[chan Snapshot]struct{}),

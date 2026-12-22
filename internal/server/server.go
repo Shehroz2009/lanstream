@@ -66,8 +66,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/events", s.handleEvents)
 	s.mux.HandleFunc("/api/media/", s.handleMedia)
 	s.mux.HandleFunc("/api/client/metadata", s.handleClientMetadata)
+	s.mux.HandleFunc("/api/client/name", s.handleClientName)
 	s.mux.HandleFunc("/api/control/auth", s.handleControlAuth)
 	s.mux.HandleFunc("/api/control/action", s.handleControlAction)
+	s.mux.HandleFunc("/api/host/viewers", s.handleHostViewers)
+	s.mux.HandleFunc("/api/host/viewers/permission", s.handleHostViewerPermission)
+	s.mux.HandleFunc("/api/host/viewers/revoke-all", s.handleHostRevokeAll)
 
 	s.mux.HandleFunc("/stream/live.mp3", s.handleLiveMP3)
 	s.mux.HandleFunc("/stream/hls/", s.handleLiveHLS)
@@ -130,12 +134,33 @@ func (s *Server) isHostAuthorized(r *http.Request) bool {
 	return false
 }
 
+func (s *Server) extractClientID(r *http.Request) string {
+	id := strings.TrimSpace(r.Header.Get("X-Client-Id"))
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("clientId"))
+	}
+	if len(id) > 64 {
+		id = id[:64]
+	}
+	return id
+}
+
+func (s *Server) canControlPlayback(r *http.Request) bool {
+	if s.isHostAuthorized(r) {
+		return true
+	}
+	return s.cfg.Engine.CanViewerControl(s.extractClientID(r))
+}
+
 func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	isHost := s.isHostAuthorized(r)
+	clientID := s.extractClientID(r)
+	canControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
 	resp := map[string]any{
-		"isHost":    isHost,
-		"hasFFmpeg": s.hasFFmpeg,
-		"lanUrls":   FormatLANURLs(s.cfg.Port),
+		"isHost":     isHost,
+		"canControl": canControl,
+		"hasFFmpeg":  s.hasFFmpeg,
+		"lanUrls":    FormatLANURLs(s.cfg.Port),
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -156,29 +181,47 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	isHostRole := r.URL.Query().Get("role") == "host" && s.isHostAuthorized(r)
+	isHost := s.isHostAuthorized(r)
+	isHostRole := r.URL.Query().Get("role") == "host" && isHost
+	clientID := s.extractClientID(r)
 	if !isHostRole {
-		s.cfg.Engine.AddViewer()
-		defer s.cfg.Engine.RemoveViewer()
+		if clientID == "" {
+			clientID = "anon-" + GenerateToken(6)
+		}
+		name := r.URL.Query().Get("name")
+		s.cfg.Engine.RegisterViewer(clientID, ClientIP(r.RemoteAddr), SummarizeDevice(r.UserAgent()), name)
+		defer s.cfg.Engine.UnregisterViewer(clientID)
 	}
 
 	ch := s.cfg.Engine.Subscribe()
 	defer s.cfg.Engine.Unsubscribe(ch)
 
-	sendSnap := func(snap player.Snapshot) bool {
-		payload, err := json.Marshal(snap)
+	sendEvent := func(eventName string, v any) bool {
+		payload, err := json.Marshal(v)
 		if err != nil {
 			return false
 		}
-		if _, err := fmt.Fprintf(w, "event: state\ndata: %s\n\n", payload); err != nil {
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, payload); err != nil {
 			return false
 		}
 		flusher.Flush()
 		return true
 	}
 
-	if !sendSnap(s.cfg.Engine.Snapshot()) {
+	if !sendEvent("state", s.cfg.Engine.Snapshot()) {
 		return
+	}
+
+	lastCanControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
+	if !sendEvent("permissions", map[string]any{"canControl": lastCanControl, "isHost": isHost}) {
+		return
+	}
+
+	lastViewerVersion := s.cfg.Engine.ViewerVersion()
+	if isHostRole {
+		if !sendEvent("viewers", s.cfg.Engine.ListViewers()) {
+			return
+		}
 	}
 
 	keepalive := time.NewTicker(15 * time.Second)
@@ -193,8 +236,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if !sendSnap(snap) {
+			if !sendEvent("state", snap) {
 				return
+			}
+			curCanControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
+			if curCanControl != lastCanControl {
+				lastCanControl = curCanControl
+				if !sendEvent("permissions", map[string]any{"canControl": curCanControl, "isHost": isHost}) {
+					return
+				}
+			}
+			if isHostRole {
+				curVV := s.cfg.Engine.ViewerVersion()
+				if curVV != lastViewerVersion {
+					lastViewerVersion = curVV
+					if !sendEvent("viewers", s.cfg.Engine.ListViewers()) {
+						return
+					}
+				}
 			}
 		case <-keepalive.C:
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
@@ -401,8 +460,8 @@ func (s *Server) handleControlAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.isHostAuthorized(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Управление доступно только хосту сервера"})
+	if !s.canControlPlayback(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Нет доступа к управлению эфиром"})
 		return
 	}
 
@@ -464,6 +523,84 @@ func (s *Server) handleControlAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleClientName(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var payload struct {
+		ClientID string `json:"clientId"`
+		Name     string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	cid := strings.TrimSpace(payload.ClientID)
+	if cid == "" {
+		cid = s.extractClientID(r)
+	}
+	if cid == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "clientId required"})
+		return
+	}
+	s.cfg.Engine.SetViewerName(cid, payload.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleHostViewers(w http.ResponseWriter, r *http.Request) {
+	if !s.isHostAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Доступно только хосту сервера"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"viewers": s.cfg.Engine.ListViewers(),
+	})
+}
+
+func (s *Server) handleHostViewerPermission(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.isHostAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Доступно только хосту сервера"})
+		return
+	}
+	var payload struct {
+		ClientID string `json:"clientId"`
+		Allow    bool   `json:"allow"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(payload.ClientID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "clientId required"})
+		return
+	}
+	s.cfg.Engine.SetViewerControl(payload.ClientID, payload.Allow)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"viewers": s.cfg.Engine.ListViewers(),
+	})
+}
+
+func (s *Server) handleHostRevokeAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.isHostAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Доступно только хосту сервера"})
+		return
+	}
+	revoked := s.cfg.Engine.RevokeAllViewers()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked": revoked,
+		"viewers": s.cfg.Engine.ListViewers(),
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

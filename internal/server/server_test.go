@@ -92,3 +92,108 @@ func TestServerAuthAndMediaEndpoints(t *testing.T) {
 func ModeMediaOrDefault() player.Mode {
 	return player.ModeMedia
 }
+
+func TestViewerGrantAndRevokePermissions(t *testing.T) {
+	eng := player.NewEngine(player.Config{
+		Mode: player.ModeMedia,
+		Tracks: []media.Track{
+			{ID: 0, Title: "Track A", Kind: media.KindAudio, Duration: 120},
+			{ID: 1, Title: "Track B", Kind: media.KindAudio, Duration: 120},
+		},
+		AutoPlay: true,
+	})
+	defer eng.Close()
+
+	srv := New(Config{
+		Engine:                eng,
+		StaticFS:              web.StaticFS(),
+		HostToken:             "host-secret",
+		AllowLocalhostControl: true,
+		Port:                  8080,
+	})
+
+	// Register two LAN viewers
+	eng.RegisterViewer("viewer-1", "192.168.1.10", "iPhone · Safari", "Дима")
+	eng.RegisterViewer("viewer-2", "192.168.1.11", "Android · Chrome", "Аня")
+
+	// 1. viewer-1 cannot control initially
+	req := httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"next"}`))
+	req.RemoteAddr = "192.168.1.10:40001"
+	req.Header.Set("X-Client-Id", "viewer-1")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 before grant, got %d", rec.Code)
+	}
+
+	// 2. viewer-1 cannot grant themselves permission
+	req = httptest.NewRequest(http.MethodPost, "/api/host/viewers/permission", bytes.NewBufferString(`{"clientId":"viewer-1","allow":true}`))
+	req.RemoteAddr = "192.168.1.10:40001"
+	req.Header.Set("X-Client-Id", "viewer-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for self-grant, got %d", rec.Code)
+	}
+
+	// 3. Host grants control to viewer-1
+	req = httptest.NewRequest(http.MethodPost, "/api/host/viewers/permission", bytes.NewBufferString(`{"clientId":"viewer-1","allow":true}`))
+	req.RemoteAddr = "192.168.1.5:50000"
+	req.Header.Set("X-Control-Token", "host-secret")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on host grant, got %d", rec.Code)
+	}
+
+	// 4. viewer-1 can now control playback
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"next"}`))
+	req.RemoteAddr = "192.168.1.10:40001"
+	req.Header.Set("X-Client-Id", "viewer-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for granted viewer-1, got %d", rec.Code)
+	}
+	if eng.Snapshot().CurrentTrack.ID != 1 {
+		t.Fatalf("expected track 1 after viewer-1 next")
+	}
+
+	// 5. viewer-2 is still forbidden
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
+	req.RemoteAddr = "192.168.1.11:40002"
+	req.Header.Set("X-Client-Id", "viewer-2")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ungranted viewer-2, got %d", rec.Code)
+	}
+
+	// 6. Granted viewer-1 still cannot access host-only viewer management
+	req = httptest.NewRequest(http.MethodGet, "/api/host/viewers", nil)
+	req.RemoteAddr = "192.168.1.10:40001"
+	req.Header.Set("X-Client-Id", "viewer-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for granted viewer accessing /api/host/viewers, got %d", rec.Code)
+	}
+
+	// 7. Host revokes all -> viewer-1 loses access immediately
+	req = httptest.NewRequest(http.MethodPost, "/api/host/viewers/revoke-all", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on revoke-all, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
+	req.RemoteAddr = "192.168.1.10:40001"
+	req.Header.Set("X-Client-Id", "viewer-1")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 after revoke-all, got %d", rec.Code)
+	}
+}

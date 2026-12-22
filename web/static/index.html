@@ -141,8 +141,15 @@
             <span id="track-artist" class="track-artist"></span>
             <span id="track-kind-tag" class="meta-tag">AUDIO</span>
             <span id="stream-uptime" class="meta-dim tabular"></span>
+            <button type="button" id="btn-viewer-name" class="meta-action-btn" hidden>Представиться</button>
           </div>
         </div>
+        <form id="viewer-name-form" class="viewer-name-form" hidden>
+          <label class="sr-only" for="viewer-name-input">Ваше имя для хоста</label>
+          <input type="text" id="viewer-name-input" class="text-input" maxlength="32" placeholder="Ваше имя (увидит хост)…">
+          <button type="submit" class="primary-btn">Сохранить</button>
+          <button type="button" id="btn-viewer-name-cancel" class="header-btn">Отмена</button>
+        </form>
       </div>
 
       <section id="host-auth-card" class="host-card" aria-label="Авторизация хоста" hidden>
@@ -162,7 +169,7 @@
         <div class="host-card-top">
           <div class="host-title-group">
             <h2>Управление эфиром</h2>
-            <span class="host-hint">Изменения синхронизируются у всех зрителей</span>
+            <span id="host-controls-hint" class="host-hint">Изменения синхронизируются у всех зрителей</span>
           </div>
           <div class="rate-selector">
             <label for="rate-select" class="rate-label">Скорость</label>
@@ -246,6 +253,17 @@
             </button>
           </div>
         </div>
+      </section>
+
+      <section id="host-viewers-card" class="host-card" aria-label="Зрители и права управления" hidden>
+        <div class="host-card-top">
+          <div class="host-title-group">
+            <h2>Зрители и права управления</h2>
+            <span class="host-hint">Выдайте или заберите управление у конкретного зрителя</span>
+          </div>
+          <button type="button" id="btn-revoke-all" class="header-btn revoke-all-btn" hidden>Забрать у всех</button>
+        </div>
+        <div id="viewers-list" class="viewers-list" role="list"></div>
       </section>
     </section>
 

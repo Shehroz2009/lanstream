@@ -39,10 +39,10 @@ func (c *Controller) Run(ctx context.Context) {
 	defer restore()
 
 	if raw {
-		fmt.Println("Клавиши управления: [Space/p] пауза  [n] вперёд  [b] назад  [r/f] -10с/+10с  [R/F] -30с/+30с  [s] смешать  [l] повтор  [0] сначала  [q] выход")
+		fmt.Println("Клавиши: [Space/p] пауза  [n] вперёд  [b] назад  [r/f] ±10с  [R/F] ±30с  [s] смешать  [l] повтор  [0] сначала  [u] зрители  [1-9] доступ  [x] забрать у всех  [q] выход")
 		c.runRawLoop(ctx)
 	} else {
-		fmt.Println("Команды (введите и нажмите Enter): p (пауза), n (вперёд), b (назад), +10/-10/+30/-30, s (смешать), l (повтор), 0 (сначала), status, q (выход)")
+		fmt.Println("Команды (Enter): p, n, b, +10/-10/+30/-30, s, l, 0, users, grant <id>, revoke <id|all>, status, q")
 		c.runLineLoop(ctx)
 	}
 }
@@ -125,7 +125,14 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		return false
 	}
 
-	switch seq[0] {
+	b := seq[0]
+	if b >= '1' && b <= '9' {
+		id := int(b - '0')
+		c.toggleViewerByShortID(id)
+		return false
+	}
+
+	switch b {
 	case ' ', 'p', 'P':
 		c.apply(c.engine.TogglePlay(), "Пауза / Старт")
 	case 'n', 'N':
@@ -146,8 +153,13 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		c.apply(c.engine.CycleRepeat(), "Повтор")
 	case '0':
 		c.apply(c.engine.Restart(), "С начала")
+	case 'u', 'U':
+		c.printViewers()
+	case 'x', 'X':
+		n := c.engine.RevokeAllViewers()
+		fmt.Printf("\rУправление отозвано у всех зрителей (%d)\n", n)
 	case 'h', '?':
-		fmt.Println("\n[Space/p] пауза  [n] вперёд  [b] назад  [←/→ или r/f] ±10с  [R/F] ±30с  [s] смешать  [l] повтор  [0] сначала  [q] выход")
+		fmt.Println("\n[Space/p] пауза  [n] вперёд  [b] назад  [←/→ или r/f] ±10с  [R/F] ±30с  [s] смешать  [l] повтор  [0] сначала  [u] зрители  [1-9] выдать/забрать доступ  [x] забрать у всех  [q] выход")
 	case 'q', 'Q', 3: // q or Ctrl+C
 		if c.onQuit != nil {
 			c.onQuit()
@@ -191,6 +203,35 @@ func (c *Controller) handleLineCommand(line string) bool {
 		c.apply(c.engine.CycleRepeat(), "Повтор")
 	case "0", "restart":
 		c.apply(c.engine.Restart(), "С начала")
+	case "u", "users", "viewers":
+		c.printViewers()
+	case "grant":
+		if len(parts) >= 2 {
+			if id, err := strconv.Atoi(strings.TrimPrefix(parts[1], "#")); err == nil {
+				if info, ok := c.engine.SetViewerControlByShortID(id, true); ok {
+					fmt.Printf("Управление ВЫДАНО зрителю #%d (%s · %s)\n", info.ShortID, viewerLabel(info), info.IP)
+				} else {
+					fmt.Printf("Зритель #%d не найден. Введите users для списка.\n", id)
+				}
+			}
+		} else {
+			fmt.Println("Использование: grant <номер зрителя>")
+		}
+	case "revoke":
+		if len(parts) >= 2 && strings.ToLower(parts[1]) == "all" {
+			n := c.engine.RevokeAllViewers()
+			fmt.Printf("Управление отозвано у всех зрителей (%d)\n", n)
+		} else if len(parts) >= 2 {
+			if id, err := strconv.Atoi(strings.TrimPrefix(parts[1], "#")); err == nil {
+				if info, ok := c.engine.SetViewerControlByShortID(id, false); ok {
+					fmt.Printf("Управление ОТОЗВАНО у зрителя #%d (%s · %s)\n", info.ShortID, viewerLabel(info), info.IP)
+				} else {
+					fmt.Printf("Зритель #%d не найден. Введите users для списка.\n", id)
+				}
+			}
+		} else {
+			fmt.Println("Использование: revoke <номер зрителя | all>")
+		}
 	case "status":
 		printStatus(os.Stdout, c.engine.Snapshot(), "Статус")
 	case "q", "quit", "exit":
@@ -199,9 +240,50 @@ func (c *Controller) handleLineCommand(line string) bool {
 		}
 		return true
 	default:
-		fmt.Printf("Неизвестная команда %q. Используйте: p, n, b, +10, -10, s, l, 0, seek <сек>, status, q\n", line)
+		fmt.Printf("Неизвестная команда %q. Доступно: p, n, b, +10, -10, s, l, 0, users, grant <id>, revoke <id|all>, status, q\n", line)
 	}
 	return false
+}
+
+func (c *Controller) printViewers() {
+	list := c.engine.ListViewers()
+	if len(list) == 0 {
+		fmt.Println("\rСейчас нет подключённых зрителей.")
+		return
+	}
+	fmt.Println("\rПодключённые зрители:")
+	for _, v := range list {
+		role := "зритель"
+		if v.CanControl {
+			role = "УПРАВЛЯЕТ"
+		}
+		fmt.Printf("  #%d  %-24s  %-15s  [%s]\n", v.ShortID, viewerLabel(v), v.IP, role)
+	}
+}
+
+func (c *Controller) toggleViewerByShortID(id int) {
+	list := c.engine.ListViewers()
+	for _, v := range list {
+		if v.ShortID == id {
+			next := !v.CanControl
+			if info, ok := c.engine.SetViewerControlByShortID(id, next); ok {
+				action := "ОТОЗВАНО"
+				if next {
+					action = "ВЫДАНО"
+				}
+				fmt.Printf("\rУправление %s: #%d (%s · %s)\n", action, info.ShortID, viewerLabel(info), info.IP)
+			}
+			return
+		}
+	}
+	fmt.Printf("\rЗритель #%d не найден (нажмите u для списка).\n", id)
+}
+
+func viewerLabel(v player.ViewerInfo) string {
+	if v.Name != "" {
+		return v.Name + " (" + v.Device + ")"
+	}
+	return v.Device
 }
 
 func (c *Controller) apply(snap player.Snapshot, action string) {

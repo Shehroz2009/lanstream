@@ -93,14 +93,60 @@ func FormatLANURLs(port int) []string {
 
 // IsLoopbackRemoteAddr checks whether an http.Request.RemoteAddr originates from localhost.
 func IsLoopbackRemoteAddr(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	host = strings.Trim(host, "[]")
+	host := ClientIP(remoteAddr)
 	if host == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// ClientIP extracts the IP address without port from RemoteAddr.
+func ClientIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return strings.Trim(host, "[]")
+}
+
+// SummarizeDevice converts an HTTP User-Agent string into a concise OS + browser label.
+func SummarizeDevice(ua string) string {
+	l := strings.ToLower(ua)
+	osName := "Устройство"
+	switch {
+	case strings.Contains(l, "iphone"):
+		osName = "iPhone"
+	case strings.Contains(l, "ipad"):
+		osName = "iPad"
+	case strings.Contains(l, "android"):
+		osName = "Android"
+	case strings.Contains(l, "windows"):
+		osName = "Windows"
+	case strings.Contains(l, "macintosh") || strings.Contains(l, "mac os x"):
+		osName = "macOS"
+	case strings.Contains(l, "linux"):
+		osName = "Linux"
+	}
+
+	browser := ""
+	switch {
+	case strings.Contains(l, "edg/") || strings.Contains(l, "edga/") || strings.Contains(l, "edgios/"):
+		browser = "Edge"
+	case strings.Contains(l, "opr/") || strings.Contains(l, "opera"):
+		browser = "Opera"
+	case strings.Contains(l, "yabrowser"):
+		browser = "Yandex"
+	case strings.Contains(l, "firefox") || strings.Contains(l, "fxios"):
+		browser = "Firefox"
+	case strings.Contains(l, "chrome") || strings.Contains(l, "crios"):
+		browser = "Chrome"
+	case strings.Contains(l, "safari"):
+		browser = "Safari"
+	}
+
+	if browser != "" {
+		return osName + " · " + browser
+	}
+	return osName
 }

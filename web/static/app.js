@@ -38,6 +38,10 @@
     trackArtist: $("track-artist"),
     trackKindTag: $("track-kind-tag"),
     streamUptime: $("stream-uptime"),
+    btnViewerName: $("btn-viewer-name"),
+    viewerNameForm: $("viewer-name-form"),
+    viewerNameInput: $("viewer-name-input"),
+    btnViewerNameCancel: $("btn-viewer-name-cancel"),
 
     hostAuthCard: $("host-auth-card"),
     hostAuthForm: $("host-auth-form"),
@@ -45,12 +49,17 @@
     hostAuthError: $("host-auth-error"),
 
     hostControls: $("host-controls"),
+    hostControlsHint: $("host-controls-hint"),
     hostToolbar: $("host-toolbar"),
     rateSelect: $("rate-select"),
     scrubRow: $("scrub-row"),
     hostSeek: $("host-seek"),
     scrubCurrent: $("scrub-current"),
     scrubTotal: $("scrub-total"),
+
+    hostViewersCard: $("host-viewers-card"),
+    btnRevokeAll: $("btn-revoke-all"),
+    viewersList: $("viewers-list"),
 
     ctrlShuffle: $("ctrl-shuffle"),
     ctrlRepeat: $("ctrl-repeat"),
@@ -82,7 +91,34 @@
   const urlParams = new URLSearchParams(window.location.search);
   const queryToken = urlParams.get("token") || "";
 
+  function getOrCreateClientId() {
+    const key = "lanstream_client_id";
+    try {
+      const existing = localStorage.getItem(key);
+      if (existing && existing.length >= 8) return existing;
+    } catch {}
+    const bytes = new Uint8Array(12);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    try { localStorage.setItem(key, id); } catch {}
+    return id;
+  }
+
+  function loadViewerName() {
+    try { return (localStorage.getItem("lanstream_viewer_name") || "").trim(); } catch { return ""; }
+  }
+
+  const clientId = getOrCreateClientId();
+  let viewerName = loadViewerName();
   let isHost = false;
+  let canControl = false;
+  let permissionsInitialized = false;
+  let activeEventSource = null;
+  let viewersCache = [];
   let hasFFmpeg = false;
   let lanUrls = [];
   let state = null;
@@ -93,6 +129,10 @@
   let isScrubbing = false;
   let queueFilter = "";
   let toastTimer = null;
+
+  function hasActiveControls() {
+    return isControlRoute ? isHost : (!isHost && canControl);
+  }
 
   // Audio visualizer state
   let audioCtx = null;
@@ -433,7 +473,7 @@
       }
 
       const isActive = state.currentTrack && item.id === state.currentTrack.id;
-      const canClick = isHost && isControlRoute;
+      const canClick = hasActiveControls();
       const node = document.createElement(canClick ? "button" : "div");
       if (canClick) node.type = "button";
       node.className = `queue-item${isActive ? " active" : ""}${canClick ? " clickable" : ""}`;
@@ -518,13 +558,20 @@
     }
   }
 
-  async function sendControl(action, extra = {}) {
-    const headers = { "Content-Type": "application/json" };
+  function authHeaders() {
+    const headers = {
+      "Content-Type": "application/json",
+      "X-Client-Id": clientId,
+    };
     if (queryToken) headers["X-Control-Token"] = queryToken;
+    return headers;
+  }
+
+  async function sendControl(action, extra = {}) {
     try {
       const res = await fetch("/api/control/action", {
         method: "POST",
-        headers,
+        headers: authHeaders(),
         body: JSON.stringify({ action, ...extra }),
       });
       if (!res.ok) {
@@ -539,11 +586,136 @@
     }
   }
 
+  async function setViewerPermission(targetClientId, allow) {
+    try {
+      const res = await fetch("/api/host/viewers/permission", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ clientId: targetClientId, allow }),
+      });
+      if (!res.ok) {
+        showToast("Не удалось обновить права зрителя");
+        return;
+      }
+      const data = await res.json();
+      renderViewers(data.viewers || []);
+      showToast(allow ? "Управление выдано зрителю" : "Управление отозвано");
+    } catch {
+      showToast("Ошибка связи с сервером");
+    }
+  }
+
+  async function revokeAllViewers() {
+    try {
+      const res = await fetch("/api/host/viewers/revoke-all", {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        showToast("Не удалось отозвать права");
+        return;
+      }
+      const data = await res.json();
+      renderViewers(data.viewers || []);
+      showToast("Управление отозвано у всех зрителей");
+    } catch {
+      showToast("Ошибка связи с сервером");
+    }
+  }
+
+  async function fetchHostViewers() {
+    if (!isHost || !isControlRoute) return;
+    try {
+      const url = queryToken ? `/api/host/viewers?token=${encodeURIComponent(queryToken)}` : "/api/host/viewers";
+      const res = await fetch(url, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        renderViewers(data.viewers || []);
+      }
+    } catch {}
+  }
+
+  function renderViewers(list) {
+    viewersCache = Array.isArray(list) ? list : [];
+    const grantedCount = viewersCache.filter((v) => v.canControl).length;
+    el.btnRevokeAll.hidden = grantedCount === 0;
+
+    el.viewersList.innerHTML = "";
+    if (viewersCache.length === 0) {
+      const p = document.createElement("p");
+      p.className = "viewers-empty";
+      p.textContent = "Пока никто из сети не подключился. Отправьте ссылку зрителям, чтобы выдать им доступ.";
+      el.viewersList.append(p);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    viewersCache.forEach((v) => {
+      const row = document.createElement("div");
+      row.className = `viewer-row${v.canControl ? " granted" : ""}`;
+      row.setAttribute("role", "listitem");
+
+      const info = document.createElement("div");
+      info.className = "viewer-row-info";
+
+      const title = document.createElement("div");
+      title.className = "viewer-row-title";
+
+      const num = document.createElement("span");
+      num.className = "viewer-num tabular";
+      num.textContent = `#${v.shortId}`;
+
+      const label = document.createElement("span");
+      label.textContent = v.name || v.device || "Зритель";
+
+      title.append(num, label);
+      if (v.canControl) {
+        const tag = document.createElement("span");
+        tag.className = "viewer-status-tag";
+        tag.textContent = "УПРАВЛЯЕТ";
+        title.append(tag);
+      }
+
+      const sub = document.createElement("span");
+      sub.className = "viewer-row-sub tabular";
+      sub.textContent = v.name
+        ? `${v.device || "Устройство"} · ${v.ip}`
+        : v.ip;
+
+      info.append(title, sub);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "grant-btn";
+      btn.setAttribute("aria-pressed", v.canControl ? "true" : "false");
+      btn.textContent = v.canControl ? "Забрать" : "Выдать";
+      btn.addEventListener("click", () => setViewerPermission(v.clientId, !v.canControl));
+
+      row.append(info, btn);
+      frag.append(row);
+    });
+
+    el.viewersList.append(frag);
+  }
+
   function applySnapshot(snap) {
     serverOffsetMs = snap.serverTimeMs - Date.now();
     state = snap;
     renderUI();
     syncMediaPlayback(false);
+  }
+
+  function handlePermissionUpdate(data) {
+    const nextCanControl = Boolean(data && data.canControl);
+    if (permissionsInitialized && !isHost && nextCanControl !== canControl) {
+      showToast(nextCanControl
+        ? "Хост выдал вам управление эфиром"
+        : "Хост отозвал доступ к управлению");
+    }
+    canControl = nextCanControl;
+    permissionsInitialized = true;
+    updateHostVisibility();
+    renderQueue();
   }
 
   let sseConnected = false;
@@ -559,8 +731,22 @@
   }
 
   function connectSSE() {
-    const roleParam = (isControlRoute && isHost) ? "?role=host" : "";
-    const es = new EventSource("/api/events" + roleParam);
+    if (activeEventSource) {
+      activeEventSource.close();
+      activeEventSource = null;
+    }
+
+    const params = new URLSearchParams();
+    params.set("clientId", clientId);
+    if (isControlRoute && isHost) {
+      params.set("role", "host");
+      if (queryToken) params.set("token", queryToken);
+    } else if (viewerName) {
+      params.set("name", viewerName);
+    }
+
+    const es = new EventSource(`/api/events?${params.toString()}`);
+    activeEventSource = es;
 
     es.addEventListener("open", () => {
       sseConnected = true;
@@ -573,6 +759,18 @@
       try {
         const snap = JSON.parse(ev.data);
         applySnapshot(snap);
+      } catch {}
+    });
+
+    es.addEventListener("permissions", (ev) => {
+      try {
+        handlePermissionUpdate(JSON.parse(ev.data));
+      } catch {}
+    });
+
+    es.addEventListener("viewers", (ev) => {
+      try {
+        renderViewers(JSON.parse(ev.data));
       } catch {}
     });
 
@@ -811,6 +1009,35 @@
       renderQueue();
     });
 
+    el.btnRevokeAll.addEventListener("click", () => revokeAllViewers());
+
+    el.btnViewerName.addEventListener("click", () => {
+      el.viewerNameInput.value = viewerName;
+      el.viewerNameForm.hidden = false;
+      el.viewerNameInput.focus();
+    });
+
+    el.btnViewerNameCancel.addEventListener("click", () => {
+      el.viewerNameForm.hidden = true;
+    });
+
+    el.viewerNameForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nextName = el.viewerNameInput.value.trim().slice(0, 32);
+      viewerName = nextName;
+      try { localStorage.setItem("lanstream_viewer_name", viewerName); } catch {}
+      el.viewerNameForm.hidden = true;
+      updateViewerNameButton();
+      try {
+        await fetch("/api/client/name", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": clientId },
+          body: JSON.stringify({ clientId, name: viewerName }),
+        });
+        showToast(viewerName ? `Имя сохранено: ${viewerName}` : "Имя очищено");
+      } catch {}
+    });
+
     el.hostAuthForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       el.hostAuthError.hidden = true;
@@ -829,8 +1056,11 @@
           return;
         }
         isHost = true;
+        canControl = true;
         updateHostVisibility();
         renderUI();
+        connectSSE();
+        fetchHostViewers();
         showToast("Пульт управления разблокирован");
       } catch {
         el.hostAuthError.textContent = "Ошибка сети";
@@ -838,9 +1068,9 @@
       }
     });
 
-    // Host keyboard shortcuts when on /control
+    // Keyboard shortcuts for Host on /control or granted viewers on /
     document.addEventListener("keydown", (e) => {
-      if (!isHost || !isControlRoute) return;
+      if (!hasActiveControls()) return;
       if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
@@ -891,25 +1121,42 @@
     });
   }
 
+  function updateViewerNameButton() {
+    el.btnViewerName.textContent = viewerName ? `Вы: ${viewerName}` : "Представиться";
+  }
+
   function updateHostVisibility() {
     if (isControlRoute) {
+      el.roleBadge.textContent = "Пульт хоста";
       el.roleBadge.hidden = false;
       el.navModeLink.hidden = false;
       el.navModeLink.href = "/";
       el.navModeLink.textContent = "Эфир";
       el.hostControls.hidden = !isHost;
+      el.hostViewersCard.hidden = !isHost;
       el.hostAuthCard.hidden = isHost;
+      el.btnViewerName.hidden = true;
+      el.viewerNameForm.hidden = true;
+      el.hostControlsHint.textContent = "Изменения синхронизируются у всех зрителей";
       document.title = "LANStream — Пульт хоста";
     } else {
-      el.roleBadge.hidden = true;
-      el.hostControls.hidden = true;
       el.hostAuthCard.hidden = true;
+      el.hostViewersCard.hidden = true;
       if (isHost) {
+        el.roleBadge.hidden = true;
+        el.hostControls.hidden = true;
+        el.btnViewerName.hidden = true;
         el.navModeLink.hidden = false;
         el.navModeLink.href = "/control";
         el.navModeLink.textContent = "Пульт";
       } else {
         el.navModeLink.hidden = true;
+        el.btnViewerName.hidden = false;
+        updateViewerNameButton();
+        el.hostControls.hidden = !canControl;
+        el.roleBadge.textContent = "Доступ выдан";
+        el.roleBadge.hidden = !canControl;
+        el.hostControlsHint.textContent = "Хост выдал вам доступ к управлению эфиром";
       }
       document.title = "LANStream — Прямой эфир";
     }
@@ -922,11 +1169,17 @@
     wireEvents();
 
     try {
-      const whoUrl = queryToken ? `/api/whoami?token=${encodeURIComponent(queryToken)}` : "/api/whoami";
-      const res = await fetch(whoUrl);
+      const whoParams = new URLSearchParams();
+      whoParams.set("clientId", clientId);
+      if (queryToken) whoParams.set("token", queryToken);
+      const res = await fetch(`/api/whoami?${whoParams.toString()}`, {
+        headers: { "X-Client-Id": clientId },
+      });
       if (res.ok) {
         const info = await res.json();
         isHost = Boolean(info.isHost);
+        canControl = Boolean(info.canControl);
+        permissionsInitialized = true;
         hasFFmpeg = Boolean(info.hasFFmpeg);
         lanUrls = Array.isArray(info.lanUrls) ? info.lanUrls : [];
       }
@@ -934,12 +1187,16 @@
 
     updateHostVisibility();
     await fetchState();
+    if (isHost && isControlRoute) {
+      fetchHostViewers();
+    }
     connectSSE();
 
     setInterval(updateClockDisplays, 500);
     setInterval(() => {
       if (!sseConnected) {
         fetchState();
+        if (isHost && isControlRoute) fetchHostViewers();
       }
       if (state && state.playing && state.mode === "media" && userUnlocked) {
         syncMediaPlayback(false);
