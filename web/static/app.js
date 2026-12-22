@@ -896,7 +896,7 @@
       el.roleBadge.hidden = false;
       el.navModeLink.hidden = false;
       el.navModeLink.href = "/";
-      el.navModeLink.textContent = "Режим зрителя";
+      el.navModeLink.textContent = "Эфир";
       el.hostControls.hidden = !isHost;
       el.hostAuthCard.hidden = isHost;
       document.title = "LANStream — Пульт хоста";
@@ -907,7 +907,7 @@
       if (isHost) {
         el.navModeLink.hidden = false;
         el.navModeLink.href = "/control";
-        el.navModeLink.textContent = "Пульт хоста";
+        el.navModeLink.textContent = "Пульт";
       } else {
         el.navModeLink.hidden = true;
       }
