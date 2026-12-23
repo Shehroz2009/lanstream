@@ -15,7 +15,25 @@ import (
 	"time"
 )
 
-// CaptureSpec defines how FFmpeg should capture system audio on the current OS.
+// BackendMode selects native zero-FFmpeg capture, legacy FFmpeg capture, or auto with fallback.
+type BackendMode string
+
+const (
+	BackendAuto   BackendMode = "auto"
+	BackendNative BackendMode = "native"
+	BackendFFmpeg BackendMode = "ffmpeg"
+)
+
+// StreamFormat selects live system-audio wire format.
+type StreamFormat string
+
+const (
+	FormatAuto StreamFormat = "auto"
+	FormatWAV  StreamFormat = "wav"
+	FormatMP3  StreamFormat = "mp3"
+)
+
+// CaptureSpec defines how FFmpeg should capture system audio on the current OS (fallback / --use-ffmpeg mode).
 type CaptureSpec struct {
 	Format      string
 	Input       string
@@ -32,17 +50,43 @@ type DeviceInfo struct {
 	Recommended bool
 }
 
+// Options configures a live system-audio Broadcaster.
+type Options struct {
+	Backend      BackendMode
+	StreamFormat StreamFormat
+	Device       string
+	FFmpegFormat string
+	Bitrate      string
+	OnHLSReady   func(bool)
+}
+
+type nativeStream struct {
+	Reader      io.ReadCloser
+	SampleRate  int
+	Channels    int
+	BackendName string
+	DisplayName string
+	SetupHint   string
+	Cleanup     func()
+}
+
 // HasFFmpeg checks if ffmpeg is installed and on PATH.
 func HasFFmpeg() bool {
 	_, err := exec.LookPath("ffmpeg")
 	return err == nil
 }
 
-// Broadcaster captures live system audio via FFmpeg and fans out MP3 + HLS streams.
+// Broadcaster captures live system audio (native zero-FFmpeg by default, with FFmpeg fallback)
+// and fans out live WAV (PCM) or MP3 (+ optional HLS) streams to connected listeners.
 type Broadcaster struct {
-	spec       CaptureSpec
-	bitrate    string
-	hlsDir     string
+	opts         Options
+	backendName  string
+	displayName  string
+	setupHint    string
+	streamFormat StreamFormat
+	wavHeader    []byte
+	hlsDir       string
+
 	mu         sync.RWMutex
 	clients    map[chan []byte]struct{}
 	paused     atomic.Bool
@@ -55,35 +99,88 @@ type Broadcaster struct {
 }
 
 // NewBroadcaster prepares a live system-audio broadcaster.
-func NewBroadcaster(spec CaptureSpec, bitrate string, onHLSReady func(bool)) (*Broadcaster, error) {
-	if !HasFFmpeg() {
-		return nil, errors.New("ffmpeg не найден в PATH — для режима --system-audio установите FFmpeg (https://ffmpeg.org)")
+func NewBroadcaster(opts Options) *Broadcaster {
+	if opts.Backend == "" {
+		opts.Backend = BackendAuto
 	}
-	if bitrate == "" {
-		bitrate = "192k"
+	if opts.StreamFormat == "" {
+		opts.StreamFormat = FormatAuto
 	}
-	hlsDir, err := os.MkdirTemp("", "lanstream-hls-*")
-	if err != nil {
-		return nil, fmt.Errorf("create hls temp dir: %w", err)
+	if opts.Bitrate == "" {
+		opts.Bitrate = "192k"
 	}
 	return &Broadcaster{
-		spec:       spec,
-		bitrate:    bitrate,
-		hlsDir:     hlsDir,
+		opts:       opts,
 		clients:    make(map[chan []byte]struct{}),
-		onHLSReady: onHLSReady,
+		onHLSReady: opts.OnHLSReady,
 		doneCh:     make(chan struct{}),
-	}, nil
+	}
 }
 
-// HLSDir returns the directory containing live HLS .m3u8 and .ts files.
+// HLSDir returns the directory containing live HLS .m3u8 and .ts files (empty if pure WAV).
 func (b *Broadcaster) HLSDir() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	return b.hlsDir
 }
 
-// Spec returns the active audio capture specification.
-func (b *Broadcaster) Spec() CaptureSpec {
-	return b.spec
+// StreamFormat returns the active output format ("wav" or "mp3").
+func (b *Broadcaster) StreamFormat() StreamFormat {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.streamFormat == "" {
+		return FormatMP3
+	}
+	return b.streamFormat
+}
+
+// StreamPath returns the primary HTTP stream endpoint path.
+func (b *Broadcaster) StreamPath() string {
+	if b.StreamFormat() == FormatWAV {
+		return "/stream/live.wav"
+	}
+	return "/stream/live.mp3"
+}
+
+// ContentType returns the HTTP Content-Type for the active stream format.
+func (b *Broadcaster) ContentType() string {
+	if b.StreamFormat() == FormatWAV {
+		return "audio/wav"
+	}
+	return "audio/mpeg"
+}
+
+// WAVHeader returns a copy of the 44-byte streaming RIFF/WAVE header (nil if MP3 mode).
+func (b *Broadcaster) WAVHeader() []byte {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if len(b.wavHeader) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(b.wavHeader))
+	copy(cp, b.wavHeader)
+	return cp
+}
+
+// DisplayName returns a human-readable description of the active capture source.
+func (b *Broadcaster) DisplayName() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.displayName
+}
+
+// BackendName returns the active backend identifier (e.g. "wasapi-loopback", "parec", "ffmpeg").
+func (b *Broadcaster) BackendName() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.backendName
+}
+
+// SetupHint returns an optional platform hint printed at startup.
+func (b *Broadcaster) SetupHint() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.setupHint
 }
 
 // SetPaused pauses or resumes audio fan-out to connected stream listeners.
@@ -91,13 +188,181 @@ func (b *Broadcaster) SetPaused(paused bool) {
 	b.paused.Store(paused)
 }
 
-// Start launches the FFmpeg audio capture pipeline in the background.
+// Start launches native capture by default, automatically falling back to FFmpeg when appropriate.
 func (b *Broadcaster) Start(parentCtx context.Context) error {
 	ctx, cancel := context.WithCancel(parentCtx)
 	b.cancel = cancel
 
-	hlsPlaylist := filepath.Join(b.hlsDir, "live.m3u8")
-	hlsSegments := filepath.Join(b.hlsDir, "seg_%05d.ts")
+	tryNative := b.opts.Backend != BackendFFmpeg && b.opts.FFmpegFormat == ""
+	var nativeErr error
+
+	if tryNative {
+		ns, err := startNativeCapture(ctx, b.opts.Device)
+		if err == nil {
+			b.mu.Lock()
+			b.backendName = ns.BackendName
+			b.displayName = ns.DisplayName
+			b.setupHint = ns.SetupHint
+			b.mu.Unlock()
+
+			// If user explicitly asked for MP3 and FFmpeg is available, encode native PCM via FFmpeg stdin.
+			if b.opts.StreamFormat == FormatMP3 && HasFFmpeg() {
+				if err := b.startFFmpegFromPCM(ctx, ns); err == nil {
+					return nil
+				} else {
+					fmt.Fprintf(os.Stderr, "Кодирование нативного потока в MP3 через FFmpeg не удалось (%v) — отдаём WAV напрямую.\n", err)
+				}
+			}
+
+			b.startRawPCM(ns)
+			return nil
+		}
+		nativeErr = err
+		if b.opts.Backend == BackendNative {
+			cancel()
+			close(b.doneCh)
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Штатный захват аудио не запустился (%v) — пробуем запасной режим FFmpeg...\n", err)
+	}
+
+	if !HasFFmpeg() {
+		cancel()
+		close(b.doneCh)
+		if nativeErr != nil {
+			return fmt.Errorf("штатный захват не удался (%v), и FFmpeg не найден в PATH", nativeErr)
+		}
+		return errors.New("ffmpeg не найден в PATH — установите FFmpeg или используйте штатный захват (без --use-ffmpeg)")
+	}
+
+	spec, err := DetectFFmpegDefault(b.opts.Device, b.opts.FFmpegFormat)
+	if err != nil {
+		cancel()
+		close(b.doneCh)
+		return err
+	}
+	if spec.Format == "" || spec.Input == "" {
+		cancel()
+		close(b.doneCh)
+		if spec.SetupHint != "" {
+			return fmt.Errorf("источник системного звука не найден: %s", spec.SetupHint)
+		}
+		return errors.New("не удалось определить источник системного звука для FFmpeg")
+	}
+
+	if err := b.startFFmpegDirect(ctx, spec); err != nil {
+		cancel()
+		close(b.doneCh)
+		return err
+	}
+	return nil
+}
+
+func (b *Broadcaster) startRawPCM(ns *nativeStream) {
+	hdr := MakeStreamingWAVHeader(ns.SampleRate, ns.Channels, 16)
+	b.mu.Lock()
+	b.streamFormat = FormatWAV
+	b.wavHeader = hdr
+	b.hlsDir = ""
+	b.mu.Unlock()
+	b.running.Store(true)
+
+	go func() {
+		defer func() {
+			b.running.Store(false)
+			if ns.Cleanup != nil {
+				ns.Cleanup()
+			}
+			b.closeAllClients()
+			close(b.doneCh)
+		}()
+
+		buf := make([]byte, 4096)
+		for {
+			n, err := ns.Reader.Read(buf)
+			if n > 0 && !b.paused.Load() {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				b.fanOut(chunk)
+			}
+			if err != nil {
+				if err != io.EOF && err != io.ErrClosedPipe {
+					b.setLastError(err.Error())
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (b *Broadcaster) startFFmpegFromPCM(ctx context.Context, ns *nativeStream) error {
+	hlsDir, err := os.MkdirTemp("", "lanstream-hls-*")
+	if err != nil {
+		return fmt.Errorf("create hls temp dir: %w", err)
+	}
+	hlsPlaylist := filepath.Join(hlsDir, "live.m3u8")
+	hlsSegments := filepath.Join(hlsDir, "seg_%05d.ts")
+
+	args := []string{
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-f", "s16le",
+		"-ar", fmt.Sprintf("%d", ns.SampleRate),
+		"-ac", fmt.Sprintf("%d", ns.Channels),
+		"-i", "pipe:0",
+		"-map", "0:a:0",
+		"-c:a", "libmp3lame",
+		"-b:a", b.opts.Bitrate,
+		"-flush_packets", "1",
+		"-f", "mp3",
+		"pipe:1",
+		"-map", "0:a:0",
+		"-c:a", "aac",
+		"-b:a", "128k",
+		"-f", "hls",
+		"-hls_time", "2",
+		"-hls_list_size", "5",
+		"-hls_flags", "delete_segments+append_list+omit_endlist",
+		"-hls_segment_filename", hlsSegments,
+		hlsPlaylist,
+	}
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.Stdin = ns.Reader
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = os.RemoveAll(hlsDir)
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = os.RemoveAll(hlsDir)
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = os.RemoveAll(hlsDir)
+		return err
+	}
+
+	b.mu.Lock()
+	b.streamFormat = FormatMP3
+	b.wavHeader = nil
+	b.hlsDir = hlsDir
+	b.backendName = ns.BackendName + "+ffmpeg-mp3"
+	b.mu.Unlock()
+	b.running.Store(true)
+
+	b.spawnFFmpegWatchers(ctx, cmd, stdout, stderr, hlsPlaylist, ns.Cleanup)
+	return nil
+}
+
+func (b *Broadcaster) startFFmpegDirect(ctx context.Context, spec CaptureSpec) error {
+	hlsDir, err := os.MkdirTemp("", "lanstream-hls-*")
+	if err != nil {
+		return fmt.Errorf("create hls temp dir: %w", err)
+	}
+	hlsPlaylist := filepath.Join(hlsDir, "live.m3u8")
+	hlsSegments := filepath.Join(hlsDir, "seg_%05d.ts")
 
 	args := []string{
 		"-hide_banner",
@@ -105,20 +370,18 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 	}
-	args = append(args, b.spec.ExtraArgs...)
+	args = append(args, spec.ExtraArgs...)
 	args = append(args,
-		"-f", b.spec.Format,
-		"-i", b.spec.Input,
-		// Output 1: continuous low-latency MP3 stream to stdout
+		"-f", spec.Format,
+		"-i", spec.Input,
 		"-map", "0:a:0",
 		"-ac", "2",
 		"-ar", "48000",
 		"-c:a", "libmp3lame",
-		"-b:a", b.bitrate,
+		"-b:a", b.opts.Bitrate,
 		"-flush_packets", "1",
 		"-f", "mp3",
 		"pipe:1",
-		// Output 2: low-latency HLS (AAC in MPEG-TS) for native iOS/macOS Safari support
 		"-map", "0:a:0",
 		"-ac", "2",
 		"-ar", "48000",
@@ -135,35 +398,44 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		cancel()
+		_ = os.RemoveAll(hlsDir)
 		return err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		cancel()
+		_ = os.RemoveAll(hlsDir)
 		return err
 	}
-
 	if err := cmd.Start(); err != nil {
-		cancel()
-		return fmt.Errorf("failed to start ffmpeg (%s / %s): %w", b.spec.Format, b.spec.Input, err)
+		_ = os.RemoveAll(hlsDir)
+		return fmt.Errorf("failed to start ffmpeg (%s / %s): %w", spec.Format, spec.Input, err)
 	}
+
+	b.mu.Lock()
+	b.streamFormat = FormatMP3
+	b.wavHeader = nil
+	b.hlsDir = hlsDir
+	b.backendName = "ffmpeg-" + spec.Format
+	b.displayName = spec.DisplayName
+	b.setupHint = spec.SetupHint
+	b.mu.Unlock()
 	b.running.Store(true)
 
-	// Monitor stderr for diagnostics
+	b.spawnFFmpegWatchers(ctx, cmd, stdout, stderr, hlsPlaylist, nil)
+	return nil
+}
+
+func (b *Broadcaster) spawnFFmpegWatchers(ctx context.Context, cmd *exec.Cmd, stdout, stderr io.ReadCloser, hlsPlaylist string, extraCleanup func()) {
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line != "" {
-				b.mu.Lock()
-				b.lastErr = line
-				b.mu.Unlock()
+				b.setLastError(line)
 			}
 		}
 	}()
 
-	// Watch for HLS playlist readiness
 	go func() {
 		ticker := time.NewTicker(400 * time.Millisecond)
 		defer ticker.Stop()
@@ -184,11 +456,13 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 		}
 	}()
 
-	// Fan out MP3 chunks to all connected HTTP listeners
 	go func() {
 		defer func() {
 			b.running.Store(false)
 			_ = cmd.Wait()
+			if extraCleanup != nil {
+				extraCleanup()
+			}
 			b.closeAllClients()
 			close(b.doneCh)
 		}()
@@ -203,16 +477,18 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 			}
 			if err != nil {
 				if err != io.EOF {
-					b.mu.Lock()
-					b.lastErr = err.Error()
-					b.mu.Unlock()
+					b.setLastError(err.Error())
 				}
 				return
 			}
 		}
 	}()
+}
 
-	return nil
+func (b *Broadcaster) setLastError(msg string) {
+	b.mu.Lock()
+	b.lastErr = msg
+	b.mu.Unlock()
 }
 
 // Subscribe attaches a live HTTP audio listener.
@@ -241,7 +517,6 @@ func (b *Broadcaster) fanOut(chunk []byte) {
 		select {
 		case ch <- chunk:
 		default:
-			// Drop oldest frame if client falls behind to preserve live latency
 			select {
 			case <-ch:
 			default:
@@ -263,14 +538,14 @@ func (b *Broadcaster) closeAllClients() {
 	}
 }
 
-// LastError returns the latest FFmpeg diagnostic message, if any.
+// LastError returns the latest backend diagnostic message, if any.
 func (b *Broadcaster) LastError() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.lastErr
 }
 
-// Close stops FFmpeg and removes temporary HLS files.
+// Close stops capture and removes temporary HLS files.
 func (b *Broadcaster) Close() {
 	if b.cancel != nil {
 		b.cancel()
@@ -279,12 +554,12 @@ func (b *Broadcaster) Close() {
 	case <-b.doneCh:
 	case <-time.After(2 * time.Second):
 	}
-	if b.hlsDir != "" {
-		_ = os.RemoveAll(b.hlsDir)
+	if dir := b.HLSDir(); dir != "" {
+		_ = os.RemoveAll(dir)
 	}
 }
 
-// ParseCustomSpec builds a CaptureSpec when user overrides format/device manually.
+// ParseCustomSpec builds a CaptureSpec when user overrides FFmpeg format/device manually.
 func ParseCustomSpec(format, device string) CaptureSpec {
 	return CaptureSpec{
 		Format:      format,

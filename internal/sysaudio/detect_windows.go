@@ -3,6 +3,7 @@
 package sysaudio
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -11,11 +12,26 @@ import (
 
 var dshowQuoted = regexp.MustCompile(`"([^"]+)"\s*\(audio\)`)
 
-// ListDevices enumerates Windows DirectShow audio capture devices via FFmpeg.
+// ListDevices enumerates native WASAPI Loopback render endpoints first, then optional FFmpeg DirectShow inputs.
 func ListDevices() ([]DeviceInfo, error) {
-	cmd := exec.Command("ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy")
-	out, _ := cmd.CombinedOutput()
-	return parseDShowAudioDevices(string(out)), nil
+	var devices []DeviceInfo
+	if wasapiDevs, err := listWASAPIRenderDevices(); err == nil {
+		devices = append(devices, wasapiDevs...)
+	}
+
+	if HasFFmpeg() {
+		cmd := exec.Command("ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy")
+		out, _ := cmd.CombinedOutput()
+		for _, d := range parseDShowAudioDevices(string(out)) {
+			d.Name = d.Name + " [DirectShow / FFmpeg]"
+			devices = append(devices, d)
+		}
+	}
+	return devices, nil
+}
+
+func startNativeCapture(ctx context.Context, overrideDevice string) (*nativeStream, error) {
+	return startWASAPILoopback(ctx, overrideDevice)
 }
 
 func parseDShowAudioDevices(output string) []DeviceInfo {
@@ -72,8 +88,8 @@ func parseDShowAudioDevices(output string) []DeviceInfo {
 	return devices
 }
 
-// DetectDefault returns the best Windows system-audio capture spec.
-func DetectDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
+// DetectFFmpegDefault returns the best Windows FFmpeg DirectShow capture spec (used by --use-ffmpeg / fallback).
+func DetectFFmpegDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
 	if overrideFormat != "" && overrideDevice != "" {
 		return ParseCustomSpec(overrideFormat, overrideDevice), nil
 	}
@@ -83,7 +99,7 @@ func DetectDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
 		format = overrideFormat
 	}
 
-	if overrideDevice != "" {
+	if overrideDevice != "" && !strings.HasPrefix(strings.ToLower(overrideDevice), "wasapi:") {
 		input := overrideDevice
 		if format == "dshow" && !strings.HasPrefix(strings.ToLower(input), "audio=") {
 			input = "audio=" + input
@@ -95,7 +111,9 @@ func DetectDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
 		}, nil
 	}
 
-	devices, _ := ListDevices()
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy")
+	out, _ := cmd.CombinedOutput()
+	devices := parseDShowAudioDevices(string(out))
 	for _, d := range devices {
 		if d.IsLoopback {
 			return CaptureSpec{
@@ -111,7 +129,7 @@ func DetectDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
 			Format:      format,
 			Input:       devices[0].ID,
 			DisplayName: "Windows Audio (" + devices[0].Name + ")",
-			SetupHint:   "Для захвата всех звуков системы включите «Стерео микшер» (Stereo Mix) в параметрах звука Windows или установите VB-Cable / screen-capture-recorder, затем проверьте --list-devices.",
+			SetupHint:   "Для захвата всех звуков системы через FFmpeg включите «Стерео микшер» (Stereo Mix) или используйте штатный WASAPI Loopback (без флага --use-ffmpeg).",
 		}, nil
 	}
 
@@ -119,6 +137,6 @@ func DetectDefault(overrideDevice, overrideFormat string) (CaptureSpec, error) {
 		Format:      format,
 		Input:       "audio=virtual-audio-capturer",
 		DisplayName: "Windows Virtual Audio",
-		SetupHint:   "Установите VB-Cable или включите Stereo Mix в Windows и укажите устройство через --audio-device.",
+		SetupHint:   "Установите VB-Cable или включите Stereo Mix в Windows, либо запустите без --use-ffmpeg для нативного WASAPI Loopback.",
 	}, nil
 }

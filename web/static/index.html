@@ -304,6 +304,15 @@
           </div>
           <button type="button" id="btn-revoke-all" class="header-btn revoke-all-btn" hidden>Забрать у всех</button>
         </div>
+        <div class="tokenless-row">
+          <label class="tokenless-label" for="toggle-tokenless">
+            <span class="tokenless-text">
+              <strong>Без токена для допущенных</strong>
+              <span class="tokenless-hint">Допущенные устройства сразу попадают в /control без ввода токена</span>
+            </span>
+            <input id="toggle-tokenless" type="checkbox" switch class="switch-input">
+          </label>
+        </div>
         <div id="viewers-list" class="viewers-list" role="list"></div>
       </section>
     </section>
@@ -322,6 +331,11 @@
         <input type="search" id="queue-search" class="text-input search-input" placeholder="Фильтр по трекам…">
       </div>
 
+      <div id="media-hls-bar" class="media-hls-bar" hidden>
+        <span class="info-key">HLS (VLC / mpv / Safari)</span>
+        <code class="info-code">/hls/live.m3u8</code>
+      </div>
+
       <div id="queue-list" class="queue-list scroller" role="list"></div>
 
       <div id="sysaudio-info" class="sysaudio-info" hidden>
@@ -330,10 +344,10 @@
           <span id="sys-device-name" class="info-val">—</span>
         </div>
         <div class="info-row">
-          <span class="info-key">MP3-поток (VLC / ПК / Android)</span>
-          <code class="info-code">/stream/live.mp3</code>
+          <span id="sys-stream-key" class="info-key">Прямой поток (VLC / ПК / Android)</span>
+          <code id="sys-stream-code" class="info-code">/stream/live.wav</code>
         </div>
-        <div class="info-row">
+        <div id="sys-hls-row" class="info-row" hidden>
           <span class="info-key">HLS-поток (iOS / Safari)</span>
           <code class="info-code">/stream/hls/live.m3u8</code>
         </div>

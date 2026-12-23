@@ -50,6 +50,7 @@ var audioExts = map[string]struct {
 	".wma":  {"audio/x-ms-wma", true},
 	".aiff": {"audio/aiff", true},
 	".aif":  {"audio/aiff", true},
+	".weba": {"audio/webm", false},
 }
 
 var videoExts = map[string]struct {
@@ -66,6 +67,11 @@ var videoExts = map[string]struct {
 	".ts":   {"video/mp2t", true},
 	".flv":  {"video/x-flv", true},
 	".wmv":  {"video/x-ms-wmv", true},
+	".3gp":  {"video/3gpp", true},
+	".mpg":  {"video/mpeg", true},
+	".mpeg": {"video/mpeg", true},
+	".mts":  {"video/mp2t", true},
+	".m2ts": {"video/mp2t", true},
 }
 
 // ClassifyExtension returns media kind, MIME type, whether transcoding is recommended, and ok.

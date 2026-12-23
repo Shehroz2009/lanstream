@@ -101,6 +101,52 @@ func IsLoopbackRemoteAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// DiscoverLocalIPs returns a set of all IP addresses assigned to local network interfaces.
+func DiscoverLocalIPs() map[string]struct{} {
+	set := make(map[string]struct{})
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				set[ip4.String()] = struct{}{}
+			} else {
+				set[ip.String()] = struct{}{}
+			}
+		}
+	}
+	for _, s := range DiscoverLANIPs() {
+		set[s] = struct{}{}
+	}
+	return set
+}
+
+// IsLocalMachineRemoteAddr reports whether remoteAddr belongs to the server machine itself
+// (loopback or one of the server's own LAN interface IPs).
+func IsLocalMachineRemoteAddr(remoteAddr string) bool {
+	if IsLoopbackRemoteAddr(remoteAddr) {
+		return true
+	}
+	host := ClientIP(remoteAddr)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			host = ip4.String()
+		} else {
+			host = ip.String()
+		}
+	}
+	_, ok := DiscoverLocalIPs()[host]
+	return ok
+}
+
 // ClientIP extracts the IP address without port from RemoteAddr.
 func ClientIP(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)

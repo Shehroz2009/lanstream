@@ -68,6 +68,7 @@
 
     hostViewersCard: $("host-viewers-card"),
     btnRevokeAll: $("btn-revoke-all"),
+    toggleTokenless: $("toggle-tokenless"),
     viewersList: $("viewers-list"),
 
     ctrlShuffle: $("ctrl-shuffle"),
@@ -89,9 +90,14 @@
     queueBadges: $("queue-badges"),
     queueSearchWrap: $("queue-search-wrap"),
     queueSearch: $("queue-search"),
+    mediaHlsBar: $("media-hls-bar"),
     queueList: $("queue-list"),
     sysaudioInfo: $("sysaudio-info"),
     sysDeviceName: $("sys-device-name"),
+    sysStreamKey: $("sys-stream-key"),
+    sysStreamCode: $("sys-stream-code"),
+    sysHlsRow: $("sys-hls-row"),
+    brandLink: document.querySelector(".brand"),
 
     toast: $("live-status"),
   };
@@ -99,21 +105,45 @@
   const isControlRoute = window.location.pathname.startsWith("/control");
   const urlParams = new URLSearchParams(window.location.search);
   const queryToken = urlParams.get("token") || "";
+  const isExplicitViewMode = urlParams.get("view") === "1";
+
+  function readCookie(name) {
+    const parts = (document.cookie || "").split(";");
+    for (const part of parts) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === name) return decodeURIComponent(rest.join("="));
+    }
+    return "";
+  }
+
+  function writeClientIDCookie(id) {
+    try {
+      document.cookie = `lanstream_client_id=${encodeURIComponent(id)}; Path=/; Max-Age=2592000; SameSite=Lax`;
+    } catch {}
+  }
 
   function getOrCreateClientId() {
     const key = "lanstream_client_id";
+    let id = "";
     try {
       const existing = localStorage.getItem(key);
-      if (existing && existing.length >= 8) return existing;
+      if (existing && existing.length >= 8) id = existing;
     } catch {}
-    const bytes = new Uint8Array(12);
-    if (window.crypto && window.crypto.getRandomValues) {
-      window.crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    if (!id) {
+      const fromCookie = readCookie(key);
+      if (fromCookie && fromCookie.length >= 8) id = fromCookie;
     }
-    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    if (!id) {
+      const bytes = new Uint8Array(12);
+      if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
     try { localStorage.setItem(key, id); } catch {}
+    writeClientIDCookie(id);
     return id;
   }
 
@@ -130,10 +160,12 @@
   let localQuality = loadLocalQuality();
   let isHost = false;
   let canControl = false;
+  let tokenlessGranted = false;
   let permissionsInitialized = false;
   let activeEventSource = null;
   let viewersCache = [];
   let hasFFmpeg = false;
+  let mediaHlsEnabled = false;
   let lanUrls = [];
   let state = null;
   let lastStateVersion = 0;
@@ -151,8 +183,20 @@
   let queueFilter = "";
   let toastTimer = null;
 
+  function canOpenControlStudio() {
+    return isHost || (canControl && tokenlessGranted);
+  }
+
   function hasActiveControls() {
-    return isControlRoute ? isHost : (!isHost && canControl);
+    return isControlRoute ? canOpenControlStudio() : (!isHost && canControl);
+  }
+
+  function maybeAutoRedirectToControl() {
+    if (!isControlRoute && !isExplicitViewMode && canOpenControlStudio()) {
+      window.location.replace("/control");
+      return true;
+    }
+    return false;
   }
 
   // Audio visualizer state
@@ -280,13 +324,14 @@
     el.audioStage.hidden = false;
     el.stage.dataset.kind = "audio";
 
-    // iOS Safari natively prefers HLS for live audio streams
+    // iOS Safari natively prefers HLS for live audio streams when available
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     const canNativeHLS = el.audio.canPlayType("application/vnd.apple.mpegurl") !== "";
+    const fallbackURL = state.systemAudioUrl || (state.systemAudioFormat === "wav" ? "/stream/live.wav" : "/stream/live.mp3");
     const targetURL = (isIOS && canNativeHLS && state.hlsReady)
       ? "/stream/hls/live.m3u8"
-      : "/stream/live.mp3";
+      : fallbackURL;
 
     if (!el.audio.dataset.streamUrl || el.audio.dataset.streamUrl !== targetURL) {
       el.audio.dataset.streamUrl = targetURL;
@@ -467,15 +512,21 @@
       el.queueHeading.textContent = "Прямой поток";
       el.queueSummary.textContent = "Режим системного звука";
       el.queueSearchWrap.hidden = true;
+      el.mediaHlsBar.hidden = true;
       el.queueList.hidden = true;
       el.sysaudioInfo.hidden = false;
       el.sysDeviceName.textContent = state.systemAudioDevice || "По умолчанию";
+      const isWav = state.systemAudioFormat === "wav";
+      el.sysStreamKey.textContent = isWav ? "WAV-поток без FFmpeg (VLC / ПК / браузер)" : "MP3-поток (VLC / ПК / Android)";
+      el.sysStreamCode.textContent = state.systemAudioUrl || (isWav ? "/stream/live.wav" : "/stream/live.mp3");
+      el.sysHlsRow.hidden = !state.hlsReady;
       setMediaControlAvailability(false);
     } else {
       const track = state.currentTrack;
       el.scrubRow.hidden = false;
       el.queueHeading.textContent = "Очередь эфира";
       el.queueSearchWrap.hidden = false;
+      el.mediaHlsBar.hidden = !(state.mediaHlsEnabled || mediaHlsEnabled);
       el.queueList.hidden = false;
       el.sysaudioInfo.hidden = true;
       setMediaControlAvailability(true);
@@ -826,16 +877,33 @@
     if (state && state.startedAtMs === snap.startedAtMs && snap.version < lastStateVersion) {
       return;
     }
+    const prevTokenless = tokenlessGranted;
+    if (typeof snap.tokenlessGranted === "boolean") {
+      tokenlessGranted = snap.tokenlessGranted;
+    }
+    if (typeof snap.mediaHlsEnabled === "boolean") {
+      mediaHlsEnabled = snap.mediaHlsEnabled;
+    }
     lastStateVersion = snap.version || 0;
     lastServerSignalMs = Date.now();
     serverOffsetMs = snap.serverTimeMs - Date.now();
     state = snap;
+    if (el.toggleTokenless) {
+      el.toggleTokenless.checked = tokenlessGranted;
+    }
+    if (prevTokenless !== tokenlessGranted) {
+      updateHostVisibility();
+      if (maybeAutoRedirectToControl()) return;
+    }
     renderUI();
     syncMediaPlayback(false);
   }
 
   function handlePermissionUpdate(data) {
     const nextCanControl = Boolean(data && data.canControl);
+    if (data && typeof data.tokenlessGranted === "boolean") {
+      tokenlessGranted = data.tokenlessGranted;
+    }
     if (permissionsInitialized && !isHost && nextCanControl !== canControl) {
       showToast(nextCanControl
         ? "Хост выдал вам управление эфиром"
@@ -844,6 +912,7 @@
     canControl = nextCanControl;
     permissionsInitialized = true;
     updateHostVisibility();
+    if (maybeAutoRedirectToControl()) return;
     renderQueue();
   }
 
@@ -1196,6 +1265,33 @@
 
     el.btnRevokeAll.addEventListener("click", () => revokeAllViewers());
 
+    if (el.toggleTokenless) {
+      el.toggleTokenless.addEventListener("change", async () => {
+        const desired = el.toggleTokenless.checked;
+        try {
+          const res = await fetch("/api/host/tokenless", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ enabled: desired }),
+          });
+          if (!res.ok) {
+            el.toggleTokenless.checked = tokenlessGranted;
+            showToast("Не удалось изменить режим без токена");
+            return;
+          }
+          const data = await res.json();
+          tokenlessGranted = Boolean(data.tokenlessGranted);
+          el.toggleTokenless.checked = tokenlessGranted;
+          showToast(tokenlessGranted
+            ? "Допущенные зрители могут входить в /control без токена"
+            : "Для входа в /control снова требуется токен");
+        } catch {
+          el.toggleTokenless.checked = tokenlessGranted;
+          showToast("Ошибка связи с сервером");
+        }
+      });
+    }
+
     el.btnViewerName.addEventListener("click", () => {
       el.viewerNameInput.value = viewerName;
       el.viewerNameForm.hidden = false;
@@ -1324,31 +1420,47 @@
   }
 
   function updateHostVisibility() {
+    if (el.toggleTokenless) {
+      el.toggleTokenless.checked = tokenlessGranted;
+    }
     if (isControlRoute) {
-      el.roleBadge.textContent = "Пульт хоста";
+      const tokenlessViewer = !isHost && canControl && tokenlessGranted;
+      const unlocked = isHost || tokenlessViewer;
+      el.roleBadge.textContent = tokenlessViewer ? "Управление без токена" : "Пульт хоста";
       el.roleBadge.hidden = false;
       el.navModeLink.hidden = false;
-      el.navModeLink.href = "/";
+      el.navModeLink.href = "/?view=1";
       el.navModeLink.textContent = "Эфир";
-      el.hostControls.hidden = !isHost;
+      if (el.brandLink) el.brandLink.href = "/?view=1";
+      el.hostControls.hidden = !unlocked;
       el.hostViewersCard.hidden = !isHost;
-      el.hostAuthCard.hidden = isHost;
-      el.btnViewerName.hidden = true;
-      el.viewerNameForm.hidden = true;
-      el.hostControlsHint.textContent = "Изменения синхронизируются у всех зрителей";
-      document.title = "LANStream — Пульт хоста";
+      el.hostAuthCard.hidden = unlocked;
+      el.btnViewerName.hidden = isHost;
+      if (isHost) {
+        el.viewerNameForm.hidden = true;
+      } else {
+        updateViewerNameButton();
+      }
+      el.hostControlsHint.textContent = tokenlessViewer
+        ? "Доступ без токена открыт хостом — изменения синхронизируются у всех"
+        : "Изменения синхронизируются у всех зрителей";
+      document.title = tokenlessViewer ? "LANStream — Пульт управления" : "LANStream — Пульт хоста";
     } else {
       el.hostAuthCard.hidden = true;
       el.hostViewersCard.hidden = true;
-      if (isHost) {
-        el.roleBadge.hidden = true;
-        el.hostControls.hidden = true;
-        el.btnViewerName.hidden = true;
+      if (el.brandLink) el.brandLink.href = isExplicitViewMode ? "/?view=1" : "/";
+      if (canOpenControlStudio()) {
         el.navModeLink.hidden = false;
         el.navModeLink.href = "/control";
         el.navModeLink.textContent = "Пульт";
       } else {
         el.navModeLink.hidden = true;
+      }
+      if (isHost) {
+        el.roleBadge.hidden = true;
+        el.hostControls.hidden = true;
+        el.btnViewerName.hidden = true;
+      } else {
         el.btnViewerName.hidden = false;
         updateViewerNameButton();
         el.hostControls.hidden = !canControl;
@@ -1360,11 +1472,20 @@
     }
   }
 
+  function setupSwitchFallback() {
+    if (!el.toggleTokenless) return;
+    if (!("switch" in HTMLInputElement.prototype)) {
+      el.toggleTokenless.classList.add("switch-fallback");
+      el.toggleTokenless.setAttribute("role", "switch");
+    }
+  }
+
   async function init() {
     applyLocalVolume();
     syncSliderCSS(el.hostSeek);
     syncSliderCSS(el.hostVolume);
     setupToolbarFallback();
+    setupSwitchFallback();
     wireEvents();
 
     try {
@@ -1378,11 +1499,15 @@
         const info = await res.json();
         isHost = Boolean(info.isHost);
         canControl = Boolean(info.canControl);
+        tokenlessGranted = Boolean(info.tokenlessGranted);
         permissionsInitialized = true;
         hasFFmpeg = Boolean(info.hasFFmpeg);
+        mediaHlsEnabled = Boolean(info.mediaHlsEnabled);
         lanUrls = Array.isArray(info.lanUrls) ? info.lanUrls : [];
       }
     } catch {}
+
+    if (maybeAutoRedirectToControl()) return;
 
     updateHostVisibility();
     await fetchState();

@@ -26,12 +26,17 @@ func HasFFprobe() bool {
 	return err == nil
 }
 
+type playlistEntry struct {
+	path  string
+	title string
+}
+
 // LoadInputs resolves a mix of local files, folders, and playlists (.m3u, .m3u8, .pls, .json, .txt).
 func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
-	var rawPaths []string
+	var rawEntries []playlistEntry
 	seen := make(map[string]struct{})
 
-	addFile := func(p string) {
+	addFile := func(p, customTitle string) {
 		abs, err := filepath.Abs(p)
 		if err != nil {
 			return
@@ -41,7 +46,7 @@ func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
 		}
 		if _, _, _, ok := ClassifyExtension(filepath.Ext(abs)); ok {
 			seen[abs] = struct{}{}
-			rawPaths = append(rawPaths, abs)
+			rawEntries = append(rawEntries, playlistEntry{path: abs, title: customTitle})
 		}
 	}
 
@@ -61,7 +66,7 @@ func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
 				return nil, err
 			}
 			for _, f := range files {
-				addFile(f)
+				addFile(f, "")
 			}
 			continue
 		}
@@ -69,12 +74,12 @@ func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
 		ext := strings.ToLower(filepath.Ext(input))
 		switch ext {
 		case ".m3u", ".m3u8", ".txt":
-			entries, err := parseM3U(input)
+			entries, err := parseM3U(input, opts.Recursive)
 			if err != nil {
 				return nil, err
 			}
 			for _, e := range entries {
-				addFile(e)
+				addFile(e.path, e.title)
 			}
 		case ".pls":
 			entries, err := parsePLS(input)
@@ -82,7 +87,7 @@ func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
 				return nil, err
 			}
 			for _, e := range entries {
-				addFile(e)
+				addFile(e, "")
 			}
 		case ".json":
 			entries, err := parseJSONPlaylist(input)
@@ -90,19 +95,22 @@ func LoadInputs(inputs []string, opts ScanOptions) ([]Track, error) {
 				return nil, err
 			}
 			for _, e := range entries {
-				addFile(e)
+				addFile(e, "")
 			}
 		default:
 			if _, _, _, ok := ClassifyExtension(ext); !ok {
 				return nil, fmt.Errorf("unsupported media or playlist file: %s", input)
 			}
-			addFile(input)
+			addFile(input, "")
 		}
 	}
 
-	tracks := make([]Track, 0, len(rawPaths))
-	for i, p := range rawPaths {
-		if t, ok := ProbeTrack(i, p, opts.UseFFprobe); ok {
+	tracks := make([]Track, 0, len(rawEntries))
+	for i, e := range rawEntries {
+		if t, ok := ProbeTrack(i, e.path, opts.UseFFprobe); ok {
+			if e.title != "" {
+				t.Title = e.title
+			}
 			tracks = append(tracks, t)
 		}
 	}
@@ -152,27 +160,49 @@ func resolvePlaylistEntry(playlistPath, entry string) string {
 	return filepath.Join(filepath.Dir(playlistPath), entry)
 }
 
-func parseM3U(path string) ([]string, error) {
+func parseM3U(path string, recursive bool) ([]playlistEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	var result []string
+	var result []playlistEntry
+	pendingTitle := ""
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		line = strings.TrimPrefix(line, "\ufeff") // strip UTF-8 BOM
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(line), "#EXTINF:") {
+			if _, title, ok := strings.Cut(line, ","); ok {
+				title = strings.TrimSpace(title)
+				if title != "" {
+					pendingTitle = title
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
 			continue
 		}
 		resolved := resolvePlaylistEntry(path, line)
 		if resolved != "" {
-			if _, err := os.Stat(resolved); err == nil {
-				result = append(result, resolved)
+			if info, err := os.Stat(resolved); err == nil {
+				if info.IsDir() {
+					if files, err := scanDirectory(resolved, recursive); err == nil {
+						for _, fp := range files {
+							result = append(result, playlistEntry{path: fp})
+						}
+					}
+				} else {
+					result = append(result, playlistEntry{path: resolved, title: pendingTitle})
+				}
 			}
 		}
+		pendingTitle = ""
 	}
 	return result, sc.Err()
 }

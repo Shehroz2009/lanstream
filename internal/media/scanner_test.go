@@ -91,4 +91,30 @@ func TestLoadDirectoryAndPlaylists(t *testing.T) {
 	if err != nil || len(jsTracks) != 2 || jsTracks[1].FileName != "track10.wav" {
 		t.Fatalf("unexpected json tracks: err=%v tracks=%+v", err, jsTracks)
 	}
+
+	// M3U with #EXTINF custom title and folder entry
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestWAV(t, filepath.Join(sub, "sub1.wav"), 1.0)
+	extM3U := filepath.Join(dir, "ext.m3u8")
+	_ = os.WriteFile(extM3U, []byte("#EXTM3U\n#EXTINF:2,My Custom Title\ntrack10.wav\nsub\n"), 0644)
+	extTracks, err := LoadInputs([]string{extM3U}, ScanOptions{Recursive: true})
+	if err != nil || len(extTracks) != 2 {
+		t.Fatalf("unexpected ext m3u tracks: err=%v tracks=%+v", err, extTracks)
+	}
+	if extTracks[0].Title != "My Custom Title" {
+		t.Fatalf("expected #EXTINF custom title, got %q", extTracks[0].Title)
+	}
+	if extTracks[1].FileName != "sub1.wav" {
+		t.Fatalf("expected expanded folder track sub1.wav, got %q", extTracks[1].FileName)
+	}
+
+	// Newly added media extensions
+	for _, ext := range []string{".3gp", ".mpg", ".mpeg", ".mts", ".m2ts", ".weba"} {
+		if _, _, _, ok := ClassifyExtension(ext); !ok {
+			t.Fatalf("expected extension %s to be supported", ext)
+		}
+	}
 }

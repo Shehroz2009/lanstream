@@ -53,6 +53,8 @@ type Snapshot struct {
 	Mode              Mode          `json:"mode"`
 	StreamTitle       string        `json:"streamTitle"`
 	SystemAudioDevice string        `json:"systemAudioDevice,omitempty"`
+	SystemAudioFormat string        `json:"systemAudioFormat,omitempty"`
+	SystemAudioURL    string        `json:"systemAudioUrl,omitempty"`
 	Playing           bool          `json:"playing"`
 	Muted             bool          `json:"muted"`
 	Volume            int           `json:"volume"` // 0..100 server master volume
@@ -69,6 +71,8 @@ type Snapshot struct {
 	StartedAtMs       int64         `json:"startedAtMs"`
 	TranscodeEnabled  bool          `json:"transcodeEnabled"`
 	HLSReady          bool          `json:"hlsReady"`
+	MediaHLSEnabled   bool          `json:"mediaHlsEnabled,omitempty"`
+	TokenlessGranted  bool          `json:"tokenlessGranted"`
 }
 
 // Engine manages synchronized broadcast state across all connected clients.
@@ -77,6 +81,8 @@ type Engine struct {
 	mode              Mode
 	streamTitle       string
 	systemAudioDevice string
+	systemAudioFormat string
+	systemAudioURL    string
 	tracks            []media.Track
 	order             []int // indices into tracks
 	cursor            int   // index into order
@@ -93,11 +99,13 @@ type Engine struct {
 	viewers           int
 	viewerMap         map[string]*viewerRecord
 	grantedClients    map[string]bool
+	tokenlessGranted  bool
 	nextViewerID      int
 	viewerVersion     uint64
 	version           uint64
 	transcodeEnabled  bool
 	hlsReady          bool
+	mediaHLSEnabled   bool
 	rng               *rand.Rand
 	subs              map[chan Snapshot]struct{}
 	stopCh            chan struct{}
@@ -109,11 +117,15 @@ type Config struct {
 	Mode              Mode
 	StreamTitle       string
 	SystemAudioDevice string
+	SystemAudioFormat string
+	SystemAudioURL    string
 	Tracks            []media.Track
 	Shuffle           bool
 	Repeat            RepeatMode
 	AutoPlay          bool
 	TranscodeEnabled  bool
+	MediaHLSEnabled   bool
+	TokenlessGranted  bool
 	Volume            int
 	Quality           Quality
 }
@@ -152,6 +164,8 @@ func NewEngine(cfg Config) *Engine {
 		mode:              cfg.Mode,
 		streamTitle:       cfg.StreamTitle,
 		systemAudioDevice: cfg.SystemAudioDevice,
+		systemAudioFormat: cfg.SystemAudioFormat,
+		systemAudioURL:    cfg.SystemAudioURL,
 		tracks:            tracksCopy,
 		order:             order,
 		cursor:            0,
@@ -166,7 +180,9 @@ func NewEngine(cfg Config) *Engine {
 		repeat:            cfg.Repeat,
 		viewerMap:         make(map[string]*viewerRecord),
 		grantedClients:    make(map[string]bool),
+		tokenlessGranted:  cfg.TokenlessGranted,
 		transcodeEnabled:  cfg.TranscodeEnabled,
+		mediaHLSEnabled:   cfg.MediaHLSEnabled,
 		rng:               rand.New(rand.NewSource(now.UnixNano())),
 		subs:              make(map[chan Snapshot]struct{}),
 		stopCh:            make(chan struct{}),
@@ -297,6 +313,8 @@ func (e *Engine) snapshotLocked(now time.Time) Snapshot {
 		Mode:              e.mode,
 		StreamTitle:       e.streamTitle,
 		SystemAudioDevice: e.systemAudioDevice,
+		SystemAudioFormat: e.systemAudioFormat,
+		SystemAudioURL:    e.systemAudioURL,
 		Playing:           e.playing,
 		Muted:             e.muted,
 		Volume:            e.volume,
@@ -313,6 +331,8 @@ func (e *Engine) snapshotLocked(now time.Time) Snapshot {
 		StartedAtMs:       e.startedAt.UnixMilli(),
 		TranscodeEnabled:  e.transcodeEnabled,
 		HLSReady:          e.hlsReady,
+		MediaHLSEnabled:   e.mediaHLSEnabled,
+		TokenlessGranted:  e.tokenlessGranted,
 	}
 }
 
@@ -333,6 +353,18 @@ func (e *Engine) TrackByID(id int) (media.Track, bool) {
 		}
 	}
 	return media.Track{}, false
+}
+
+// SetSystemAudioInfo updates the active system audio device name, format, and live URL.
+func (e *Engine) SetSystemAudioInfo(device, format, streamURL string) {
+	e.mu.Lock()
+	e.systemAudioDevice = device
+	e.systemAudioFormat = format
+	e.systemAudioURL = streamURL
+	e.version++
+	snap := e.snapshotLocked(time.Now())
+	e.mu.Unlock()
+	e.broadcast(snap)
 }
 
 // SetHLSReady updates whether live HLS segments are ready.
@@ -501,6 +533,55 @@ func (e *Engine) SelectTrack(trackID int) Snapshot {
 	e.mu.Unlock()
 	e.broadcast(snap)
 	return snap
+}
+
+// SelectQueueIndex jumps directly to a 0-based position in the active queue.
+func (e *Engine) SelectQueueIndex(pos int) (Snapshot, bool) {
+	e.mu.Lock()
+	now := time.Now()
+	if e.mode != ModeMedia || pos < 0 || pos >= len(e.order) {
+		snap := e.snapshotLocked(now)
+		e.mu.Unlock()
+		return snap, false
+	}
+	e.cursor = pos
+	e.position = 0
+	e.updatedAt = now
+	e.playing = true
+	e.version++
+	snap := e.snapshotLocked(now)
+	e.mu.Unlock()
+	e.broadcast(snap)
+	return snap, true
+}
+
+// TokenlessGranted reports whether viewers with control permission can access /control without a token.
+func (e *Engine) TokenlessGranted() bool {
+	e.mu.RLock()
+	enabled := e.tokenlessGranted
+	e.mu.RUnlock()
+	return enabled
+}
+
+// SetTokenlessGranted enables or disables tokenless /control access for viewers granted control permission.
+func (e *Engine) SetTokenlessGranted(enabled bool) Snapshot {
+	e.mu.Lock()
+	now := time.Now()
+	e.tokenlessGranted = enabled
+	e.viewerVersion++
+	e.version++
+	snap := e.snapshotLocked(now)
+	e.mu.Unlock()
+	e.broadcast(snap)
+	return snap
+}
+
+// ToggleTokenlessGranted flips tokenless /control access for granted viewers.
+func (e *Engine) ToggleTokenlessGranted() Snapshot {
+	e.mu.RLock()
+	cur := e.tokenlessGranted
+	e.mu.RUnlock()
+	return e.SetTokenlessGranted(!cur)
 }
 
 // SetShuffle enables or disables shuffle while preserving the currently playing track.

@@ -15,17 +15,22 @@ import (
 	"strings"
 	"time"
 
+	"lanstream/internal/hls"
 	"lanstream/internal/media"
 	"lanstream/internal/player"
 	"lanstream/internal/sysaudio"
 )
 
-const tokenCookieName = "lanstream_host_token"
+const (
+	tokenCookieName    = "lanstream_host_token"
+	clientIDCookieName = "lanstream_client_id"
+)
 
 // Config holds HTTP server settings.
 type Config struct {
 	Engine                *player.Engine
 	Broadcaster           *sysaudio.Broadcaster
+	MediaHLS              *hls.MediaBroadcaster
 	StaticFS              fs.FS
 	HostToken             string
 	AllowLocalhostControl bool
@@ -58,6 +63,13 @@ func New(cfg Config) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Control-Token, X-Client-Id")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -77,14 +89,26 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/host/viewers", s.handleHostViewers)
 	s.mux.HandleFunc("/api/host/viewers/permission", s.handleHostViewerPermission)
 	s.mux.HandleFunc("/api/host/viewers/revoke-all", s.handleHostRevokeAll)
+	s.mux.HandleFunc("/api/host/tokenless", s.handleHostTokenless)
 
 	s.mux.HandleFunc("/stream/live.mp3", s.handleLiveMP3)
+	s.mux.HandleFunc("/stream/live.wav", s.handleLiveWAV)
+	s.mux.HandleFunc("/audio", s.handleLiveAudioAlias)
 	s.mux.HandleFunc("/stream/hls/", s.handleLiveHLS)
+	s.mux.HandleFunc("/hls/", s.handleLiveHLS)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Query().Get("view") != "1" && s.canAccessControlPage(r) {
+		target := "/control"
+		if qToken := r.URL.Query().Get("token"); qToken != "" && s.validToken(qToken) {
+			target = "/control?token=" + qToken
+		}
+		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
 	s.serveEmbeddedHTML(w, "index.html")
@@ -133,7 +157,7 @@ func (s *Server) isHostAuthorized(r *http.Request) bool {
 	if c, err := r.Cookie(tokenCookieName); err == nil && s.validToken(c.Value) {
 		return true
 	}
-	if s.cfg.AllowLocalhostControl && IsLoopbackRemoteAddr(r.RemoteAddr) {
+	if s.cfg.AllowLocalhostControl && IsLocalMachineRemoteAddr(r.RemoteAddr) {
 		return true
 	}
 	return false
@@ -143,6 +167,11 @@ func (s *Server) extractClientID(r *http.Request) string {
 	id := strings.TrimSpace(r.Header.Get("X-Client-Id"))
 	if id == "" {
 		id = strings.TrimSpace(r.URL.Query().Get("clientId"))
+	}
+	if id == "" {
+		if c, err := r.Cookie(clientIDCookieName); err == nil {
+			id = strings.TrimSpace(c.Value)
+		}
 	}
 	if len(id) > 64 {
 		id = id[:64]
@@ -157,15 +186,28 @@ func (s *Server) canControlPlayback(r *http.Request) bool {
 	return s.cfg.Engine.CanViewerControl(s.extractClientID(r))
 }
 
+func (s *Server) canAccessControlPage(r *http.Request) bool {
+	if s.isHostAuthorized(r) {
+		return true
+	}
+	return s.cfg.Engine.TokenlessGranted() && s.cfg.Engine.CanViewerControl(s.extractClientID(r))
+}
+
 func (s *Server) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
 	isHost := s.isHostAuthorized(r)
 	clientID := s.extractClientID(r)
 	canControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
+	tokenlessGranted := s.cfg.Engine.TokenlessGranted()
+	canOpenControl := isHost || (canControl && tokenlessGranted)
+	snap := s.cfg.Engine.Snapshot()
 	resp := map[string]any{
-		"isHost":     isHost,
-		"canControl": canControl,
-		"hasFFmpeg":  s.hasFFmpeg,
-		"lanUrls":    FormatLANURLs(s.cfg.Port),
+		"isHost":           isHost,
+		"canControl":       canControl,
+		"tokenlessGranted": tokenlessGranted,
+		"canOpenControl":   canOpenControl,
+		"hasFFmpeg":        s.hasFFmpeg,
+		"mediaHlsEnabled":  snap.MediaHLSEnabled,
+		"lanUrls":          FormatLANURLs(s.cfg.Port),
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -218,7 +260,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lastCanControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
-	if !sendEvent("permissions", map[string]any{"canControl": lastCanControl, "isHost": isHost}) {
+	lastTokenless := s.cfg.Engine.TokenlessGranted()
+	if !sendEvent("permissions", map[string]any{
+		"canControl":       lastCanControl,
+		"isHost":           isHost,
+		"tokenlessGranted": lastTokenless,
+	}) {
 		return
 	}
 
@@ -245,9 +292,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			curCanControl := isHost || s.cfg.Engine.CanViewerControl(clientID)
-			if curCanControl != lastCanControl {
+			curTokenless := snap.TokenlessGranted
+			if curCanControl != lastCanControl || curTokenless != lastTokenless {
 				lastCanControl = curCanControl
-				if !sendEvent("permissions", map[string]any{"canControl": curCanControl, "isHost": isHost}) {
+				lastTokenless = curTokenless
+				if !sendEvent("permissions", map[string]any{
+					"canControl":       curCanControl,
+					"isHost":           isHost,
+					"tokenlessGranted": curTokenless,
+				}) {
 					return
 				}
 			}
@@ -548,21 +601,57 @@ func (s *Server) streamTranscodedTrack(w http.ResponseWriter, r *http.Request, t
 	_ = cmd.Wait()
 }
 
+func (s *Server) handleLiveAudioAlias(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Broadcaster == nil {
+		http.Error(w, "system audio stream is not active", http.StatusNotFound)
+		return
+	}
+	if s.cfg.Broadcaster.StreamFormat() == sysaudio.FormatWAV {
+		s.handleLiveWAV(w, r)
+		return
+	}
+	s.handleLiveMP3(w, r)
+}
+
+func (s *Server) handleLiveWAV(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Broadcaster == nil {
+		http.Error(w, "system audio stream is not active", http.StatusNotFound)
+		return
+	}
+	hdr := s.cfg.Broadcaster.WAVHeader()
+	if len(hdr) == 0 {
+		http.Error(w, "live WAV stream is not active (server is outputting MP3)", http.StatusNotFound)
+		return
+	}
+	s.streamLiveAudio(w, r, "audio/wav", hdr)
+}
+
 func (s *Server) handleLiveMP3(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Broadcaster == nil {
 		http.Error(w, "system audio stream is not active", http.StatusNotFound)
 		return
 	}
+	s.streamLiveAudio(w, r, "audio/mpeg", nil)
+}
+
+func (s *Server) streamLiveAudio(w http.ResponseWriter, r *http.Request, contentType string, preamble []byte) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Connection", "keep-alive")
+
+	if len(preamble) > 0 {
+		if _, err := w.Write(preamble); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
 
 	ch := s.cfg.Broadcaster.Subscribe()
 	defer s.cfg.Broadcaster.Unsubscribe(ch)
@@ -585,17 +674,46 @@ func (s *Server) handleLiveMP3(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLiveHLS(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Broadcaster == nil {
+	hlsDir := ""
+	if s.cfg.Broadcaster != nil && s.cfg.Broadcaster.HLSDir() != "" {
+		hlsDir = s.cfg.Broadcaster.HLSDir()
+	} else if s.cfg.MediaHLS != nil && s.cfg.MediaHLS.Dir() != "" {
+		hlsDir = s.cfg.MediaHLS.Dir()
+	}
+	if hlsDir == "" {
 		http.NotFound(w, r)
 		return
 	}
-	name := strings.TrimPrefix(r.URL.Path, "/stream/hls/")
+
+	name := r.URL.Path
+	switch {
+	case strings.HasPrefix(name, "/stream/hls/"):
+		name = strings.TrimPrefix(name, "/stream/hls/")
+	case strings.HasPrefix(name, "/hls/"):
+		name = strings.TrimPrefix(name, "/hls/")
+	}
 	if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
 		http.Error(w, "invalid hls path", http.StatusBadRequest)
 		return
 	}
-	fullPath := filepath.Join(s.cfg.Broadcaster.HLSDir(), name)
+	fullPath := filepath.Join(hlsDir, name)
+
+	// Wait briefly for live.m3u8 right after startup or track switch
 	if strings.HasSuffix(name, ".m3u8") {
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			if _, err := os.Stat(fullPath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	} else if strings.HasSuffix(name, ".ts") {
@@ -827,6 +945,32 @@ func (s *Server) handleHostRevokeAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revoked": revoked,
 		"viewers": s.cfg.Engine.ListViewers(),
+	})
+}
+
+func (s *Server) handleHostTokenless(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.isHostAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Доступно только хосту сервера"})
+		return
+	}
+	var payload struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&payload)
+	}
+	var snap player.Snapshot
+	if payload.Enabled != nil {
+		snap = s.cfg.Engine.SetTokenlessGranted(*payload.Enabled)
+	} else {
+		snap = s.cfg.Engine.ToggleTokenlessGranted()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tokenlessGranted": snap.TokenlessGranted,
 	})
 }
 

@@ -49,7 +49,7 @@ func TestServerAuthAndMediaEndpoints(t *testing.T) {
 
 	// 2. Non-localhost control action without token must be forbidden
 	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
-	req.RemoteAddr = "192.168.1.55:54321"
+	req.RemoteAddr = "198.51.100.55:54321"
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -58,7 +58,7 @@ func TestServerAuthAndMediaEndpoints(t *testing.T) {
 
 	// 3. Non-localhost with valid token succeeds
 	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
-	req.RemoteAddr = "192.168.1.55:54321"
+	req.RemoteAddr = "198.51.100.55:54321"
 	req.Header.Set("X-Control-Token", "secret123")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -113,12 +113,12 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 	})
 
 	// Register two LAN viewers
-	eng.RegisterViewer("viewer-1", "192.168.1.10", "iPhone · Safari", "Дима")
-	eng.RegisterViewer("viewer-2", "192.168.1.11", "Android · Chrome", "Аня")
+	eng.RegisterViewer("viewer-1", "198.51.100.10", "iPhone · Safari", "Дима")
+	eng.RegisterViewer("viewer-2", "198.51.100.11", "Android · Chrome", "Аня")
 
 	// 1. viewer-1 cannot control initially
 	req := httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"next"}`))
-	req.RemoteAddr = "192.168.1.10:40001"
+	req.RemoteAddr = "198.51.100.10:40001"
 	req.Header.Set("X-Client-Id", "viewer-1")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -128,7 +128,7 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 	// 2. viewer-1 cannot grant themselves permission
 	req = httptest.NewRequest(http.MethodPost, "/api/host/viewers/permission", bytes.NewBufferString(`{"clientId":"viewer-1","allow":true}`))
-	req.RemoteAddr = "192.168.1.10:40001"
+	req.RemoteAddr = "198.51.100.10:40001"
 	req.Header.Set("X-Client-Id", "viewer-1")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -138,7 +138,7 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 	// 3. Host grants control to viewer-1
 	req = httptest.NewRequest(http.MethodPost, "/api/host/viewers/permission", bytes.NewBufferString(`{"clientId":"viewer-1","allow":true}`))
-	req.RemoteAddr = "192.168.1.5:50000"
+	req.RemoteAddr = "203.0.113.5:50000"
 	req.Header.Set("X-Control-Token", "host-secret")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -148,7 +148,7 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 	// 4. viewer-1 can now control playback
 	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"next"}`))
-	req.RemoteAddr = "192.168.1.10:40001"
+	req.RemoteAddr = "198.51.100.10:40001"
 	req.Header.Set("X-Client-Id", "viewer-1")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -161,7 +161,7 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 	// 5. viewer-2 is still forbidden
 	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
-	req.RemoteAddr = "192.168.1.11:40002"
+	req.RemoteAddr = "198.51.100.11:40002"
 	req.Header.Set("X-Client-Id", "viewer-2")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -171,7 +171,7 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 	// 6. Granted viewer-1 still cannot access host-only viewer management
 	req = httptest.NewRequest(http.MethodGet, "/api/host/viewers", nil)
-	req.RemoteAddr = "192.168.1.10:40001"
+	req.RemoteAddr = "198.51.100.10:40001"
 	req.Header.Set("X-Client-Id", "viewer-1")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -189,12 +189,130 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"pause"}`))
-	req.RemoteAddr = "192.168.1.10:40001"
+	req.RemoteAddr = "198.51.100.10:40001"
 	req.Header.Set("X-Client-Id", "viewer-1")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 after revoke-all, got %d", rec.Code)
+	}
+}
+
+func TestCORSAndTokenlessAutoRedirect(t *testing.T) {
+	eng := player.NewEngine(player.Config{
+		Mode: player.ModeMedia,
+		Tracks: []media.Track{
+			{ID: 0, Title: "Track A", Kind: media.KindAudio, Duration: 120},
+		},
+		AutoPlay: true,
+	})
+	defer eng.Close()
+
+	srv := New(Config{
+		Engine:                eng,
+		StaticFS:              web.StaticFS(),
+		HostToken:             "host-secret",
+		AllowLocalhostControl: true,
+		Port:                  8080,
+	})
+
+	// 1. CORS headers & OPTIONS preflight
+	req := httptest.NewRequest(http.MethodOptions, "/api/state", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on OPTIONS, got %d", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS *, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 2. Host localhost GET / auto-redirects to /control; GET /?view=1 stays 200
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/control" {
+		t.Fatalf("expected 302 -> /control for host, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/?view=1", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for host /?view=1, got %d", rec.Code)
+	}
+
+	// 3. Remote viewer with valid token cookie redirects to /control
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.20:40000"
+	req.AddCookie(&http.Cookie{Name: tokenCookieName, Value: "host-secret"})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/control" {
+		t.Fatalf("expected 302 -> /control for token cookie, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 4. Grant viewer-abc, keep tokenless=false -> no redirect yet
+	eng.SetViewerControl("viewer-abc", true)
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.21:40001"
+	req.AddCookie(&http.Cookie{Name: clientIDCookieName, Value: "viewer-abc"})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 while tokenless=false, got %d", rec.Code)
+	}
+
+	// 5. Non-host cannot enable tokenless
+	req = httptest.NewRequest(http.MethodPost, "/api/host/tokenless", bytes.NewBufferString(`{"enabled":true}`))
+	req.RemoteAddr = "198.51.100.21:40001"
+	req.Header.Set("X-Client-Id", "viewer-abc")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-host toggling tokenless, got %d", rec.Code)
+	}
+
+	// 6. Host enables tokenless -> granted viewer-abc redirects to /control, ungranted stays 200
+	req = httptest.NewRequest(http.MethodPost, "/api/host/tokenless", bytes.NewBufferString(`{"enabled":true}`))
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !eng.TokenlessGranted() {
+		t.Fatalf("expected host tokenless toggle 200/true, got %d / %v", rec.Code, eng.TokenlessGranted())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.21:40001"
+	req.AddCookie(&http.Cookie{Name: clientIDCookieName, Value: "viewer-abc"})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/control" {
+		t.Fatalf("expected 302 -> /control for tokenless granted viewer, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/whoami", nil)
+	req.RemoteAddr = "198.51.100.21:40001"
+	req.AddCookie(&http.Cookie{Name: clientIDCookieName, Value: "viewer-abc"})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var who map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &who); err != nil {
+		t.Fatal(err)
+	}
+	if who["canOpenControl"] != true || who["tokenlessGranted"] != true || who["isHost"] != false {
+		t.Fatalf("unexpected whoami for tokenless granted viewer: %+v", who)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.22:40002"
+	req.AddCookie(&http.Cookie{Name: clientIDCookieName, Value: "stranger"})
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for ungranted viewer even when tokenless=true, got %d", rec.Code)
 	}
 }
 

@@ -1,8 +1,11 @@
-//go:build windows || ios || (!linux && !darwin && !android && !freebsd && !openbsd && !netbsd)
+//go:build ios || (!linux && !darwin && !android && !windows && !freebsd && !openbsd && !netbsd)
 
 package term
 
-import "os"
+import (
+	"context"
+	"os"
+)
 
 func isTerminal(f *os.File) bool {
 	fi, err := f.Stat()
@@ -12,7 +15,7 @@ func isTerminal(f *os.File) bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
-// enableRawMode falls back cleanly to line-based command mode on Windows/iOS without CGo.
-func enableRawMode() (restore func(), ok bool) {
-	return func() {}, false
+// startRawKeyReader falls back cleanly to line-based command mode on iOS/exotic OSes without CGo.
+func startRawKeyReader(_ context.Context) (<-chan []byte, func(), bool) {
+	return nil, func() {}, false
 }

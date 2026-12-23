@@ -99,4 +99,23 @@ func TestEnginePlaybackControls(t *testing.T) {
 	if eng.AddViewer() != 1 || eng.AddViewer() != 2 || eng.RemoveViewer() != 1 {
 		t.Fatal("viewer count mismatch")
 	}
+
+	// Direct queue jump
+	if snap, ok := eng.SelectQueueIndex(1); !ok || snap.Cursor != 1 || snap.CurrentTrack.ID != 1 {
+		t.Fatalf("expected jump to queue index 1, got ok=%v snap=%+v", ok, snap)
+	}
+	if _, ok := eng.SelectQueueIndex(99); ok {
+		t.Fatal("expected out-of-range SelectQueueIndex to return false")
+	}
+
+	// Tokenless granted toggle
+	if eng.TokenlessGranted() {
+		t.Fatal("expected tokenlessGranted false by default")
+	}
+	if !eng.ToggleTokenlessGranted().TokenlessGranted || !eng.TokenlessGranted() {
+		t.Fatal("expected tokenlessGranted true after toggle")
+	}
+	if eng.SetTokenlessGranted(false).TokenlessGranted {
+		t.Fatal("expected tokenlessGranted false after SetTokenlessGranted(false)")
+	}
 }
