@@ -22,27 +22,28 @@ import (
 	"lanstream/web"
 )
 
-const version = "1.1.1"
+const version = "1.1.2"
 
 func main() {
 	var (
-		systemAudio        bool
-		listDevices        bool
-		audioDevice        string
-		audioFormat        string
-		bitrate            string
-		host               string
-		port               int
-		title              string
-		shuffle            bool
-		repeat             string
-		startPaused        bool
-		recursive          bool
-		forceTranscode     bool
-		token              string
-		requireTokenLocal  bool
-		noTUI              bool
-		showVersion        bool
+		systemAudio       bool
+		listDevices       bool
+		audioDevice       string
+		audioFormat       string
+		bitrate           string
+		host              string
+		port              int
+		title             string
+		shuffle           bool
+		repeat            string
+		startPaused       bool
+		recursive         bool
+		forceTranscode    bool
+		chunkSeconds      float64
+		token             string
+		requireTokenLocal bool
+		noTUI             bool
+		showVersion       bool
 	)
 
 	flag.BoolVar(&systemAudio, "system-audio", false, "Стримить все звуки системы в реальном времени (требуется FFmpeg)")
@@ -60,6 +61,7 @@ func main() {
 	flag.BoolVar(&startPaused, "paused", false, "Запустить эфир на паузе")
 	flag.BoolVar(&recursive, "recursive", true, "Рекурсивно сканировать вложенные папки")
 	flag.BoolVar(&forceTranscode, "transcode", false, "Принудительно перекодировать все файлы через FFmpeg")
+	flag.Float64Var(&chunkSeconds, "chunk-seconds", 5.0, "Длина чанка буферизации в секундах (по умолчанию 5с под битрейт файла)")
 	flag.StringVar(&token, "token", "", "Токен доступа к пульту управления /control (по умолчанию генерируется случайно)")
 	flag.BoolVar(&requireTokenLocal, "require-token-local", false, "Требовать токен даже при входе с localhost")
 	flag.BoolVar(&noTUI, "no-tui", false, "Отключить интерактивные горячие клавиши в терминале")
@@ -204,6 +206,7 @@ func main() {
 		HostToken:             token,
 		AllowLocalhostControl: !requireTokenLocal,
 		ForceTranscode:        forceTranscode,
+		ChunkSeconds:          chunkSeconds,
 		Port:                  actualPort,
 	})
 

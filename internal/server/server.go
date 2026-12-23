@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ type Config struct {
 	HostToken             string
 	AllowLocalhostControl bool
 	ForceTranscode        bool
+	ChunkSeconds          float64
 	Port                  int
 }
 
@@ -42,6 +44,9 @@ type Server struct {
 
 // New creates a configured HTTP streaming server.
 func New(cfg Config) *Server {
+	if cfg.ChunkSeconds <= 0 {
+		cfg.ChunkSeconds = defaultChunkSeconds
+	}
 	s := &Server{
 		cfg:        cfg,
 		mux:        http.NewServeMux(),
@@ -264,9 +269,39 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 const (
-	audioRangeChunkBytes int64 = 256 * 1024  // 256 KB (~8-10s of audio) so browsers never pre-download whole tracks
-	videoRangeChunkBytes int64 = 1024 * 1024 // 1 MB (~3-5s of video)
+	defaultChunkSeconds  float64 = 5.0
+	minAudioChunkBytes   int64   = 128 * 1024       // 128 KB floor for audio headers
+	minVideoChunkBytes   int64   = 1024 * 1024      // 1 MB floor for video GOP/headers
+	fallbackAudioChunk   int64   = 256 * 1024       // fallback when audio duration is unknown
+	fallbackVideoChunk   int64   = 8 * 1024 * 1024  // 8 MB fallback for HD/4K video until duration is known
+	maxChunkBytesCeiling int64   = 64 * 1024 * 1024 // 64 MB safety ceiling (~100 Mbps 4K UHD for 5s)
 )
+
+// computeChunkBytes returns the byte size corresponding to chunkSeconds of playback for this track.
+func computeChunkBytes(track media.Track, fileSize int64, chunkSeconds float64) int64 {
+	if chunkSeconds <= 0 {
+		chunkSeconds = defaultChunkSeconds
+	}
+	if track.Duration > 0 && fileSize > 0 {
+		bytesPerSec := float64(fileSize) / track.Duration
+		chunk := int64(math.Ceil(bytesPerSec * chunkSeconds))
+		floor := minAudioChunkBytes
+		if track.Kind == media.KindVideo {
+			floor = minVideoChunkBytes
+		}
+		if chunk < floor {
+			chunk = floor
+		}
+		if chunk > maxChunkBytesCeiling {
+			chunk = maxChunkBytesCeiling
+		}
+		return chunk
+	}
+	if track.Kind == media.KindVideo {
+		return fallbackVideoChunk
+	}
+	return fallbackAudioChunk
+}
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/media/")
@@ -306,10 +341,7 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxChunk := audioRangeChunkBytes
-	if track.Kind == media.KindVideo {
-		maxChunk = videoRangeChunkBytes
-	}
+	maxChunk := computeChunkBytes(track, info.Size(), s.cfg.ChunkSeconds)
 	serveStreamingRange(w, r, f, info.Size(), track.MimeType, maxChunk)
 }
 

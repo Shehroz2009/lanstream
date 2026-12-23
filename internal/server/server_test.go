@@ -200,28 +200,38 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 
 func TestMediaStreamingRangeCapAndNoCache(t *testing.T) {
 	dir := t.TempDir()
+	// 1) Audio file: 2 MB over 40s => 50 KB/s => 5s chunk = 250 KB (256000 bytes)
 	bigAudio := filepath.Join(dir, "big.mp3")
-	totalSize := 1024 * 1024 // 1 MB
-	if err := os.WriteFile(bigAudio, bytes.Repeat([]byte("X"), totalSize), 0644); err != nil {
+	audioSize := 2 * 1024 * 1024
+	if err := os.WriteFile(bigAudio, bytes.Repeat([]byte("X"), audioSize), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) High-bitrate video: 10 MB over 10s => 1 MB/s => 5s chunk = 5 MB (5242880 bytes)
+	hdVideo := filepath.Join(dir, "uhd.mp4")
+	videoSize := 10 * 1024 * 1024
+	if err := os.WriteFile(hdVideo, bytes.Repeat([]byte("V"), videoSize), 0644); err != nil {
 		t.Fatal(err)
 	}
 
 	eng := player.NewEngine(player.Config{
 		Mode: player.ModeMedia,
 		Tracks: []media.Track{
-			{ID: 0, Path: bigAudio, FileName: "big.mp3", Title: "Big", Kind: media.KindAudio, MimeType: "audio/mpeg", Duration: 180},
+			{ID: 0, Path: bigAudio, FileName: "big.mp3", Title: "Big", Kind: media.KindAudio, MimeType: "audio/mpeg", Duration: 40},
+			{ID: 1, Path: hdVideo, FileName: "uhd.mp4", Title: "UHD", Kind: media.KindVideo, MimeType: "video/mp4", Duration: 10},
 		},
 		AutoPlay: true,
 	})
 	defer eng.Close()
 
 	srv := New(Config{
-		Engine:   eng,
-		StaticFS: web.StaticFS(),
-		Port:     8080,
+		Engine:       eng,
+		StaticFS:     web.StaticFS(),
+		ChunkSeconds: 5.0,
+		Port:         8080,
 	})
 
-	// Open-ended Range: bytes=0- must be capped to audioRangeChunkBytes (256 KB) and have no-store
+	// Audio open-ended Range: bytes=0- => exact 5 seconds = 2 MB / 40s * 5s = 262144 bytes
 	req := httptest.NewRequest(http.MethodGet, "/api/media/0", nil)
 	req.Header.Set("Range", "bytes=0-")
 	rec := httptest.NewRecorder()
@@ -230,16 +240,31 @@ func TestMediaStreamingRangeCapAndNoCache(t *testing.T) {
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("expected 206, got %d", rec.Code)
 	}
-	if int64(rec.Body.Len()) != audioRangeChunkBytes {
-		t.Fatalf("expected capped chunk %d bytes, got %d", audioRangeChunkBytes, rec.Body.Len())
+	expectedAudioChunk := int64(audioSize) * 5 / 40
+	if int64(rec.Body.Len()) != expectedAudioChunk {
+		t.Fatalf("expected 5s audio chunk %d bytes, got %d", expectedAudioChunk, rec.Body.Len())
 	}
 	cc := rec.Header().Get("Cache-Control")
 	if !bytes.Contains([]byte(cc), []byte("no-store")) {
 		t.Fatalf("expected Cache-Control no-store, got %q", cc)
 	}
 
+	// High-bitrate video open-ended Range: bytes=0- => exact 5 seconds = 10 MB / 10s * 5s = 5 MB (not stuck at 1 MB!)
+	req = httptest.NewRequest(http.MethodGet, "/api/media/1", nil)
+	req.Header.Set("Range", "bytes=0-")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 for video, got %d", rec.Code)
+	}
+	expectedVideoChunk := int64(videoSize) * 5 / 10
+	if int64(rec.Body.Len()) != expectedVideoChunk {
+		t.Fatalf("expected 5s video chunk %d bytes, got %d", expectedVideoChunk, rec.Body.Len())
+	}
+
 	// Suffix range bytes=-512 must return last 512 bytes (needed for MP4 moov atom)
-	req = httptest.NewRequest(http.MethodGet, "/api/media/0", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/media/1", nil)
 	req.Header.Set("Range", "bytes=-512")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
