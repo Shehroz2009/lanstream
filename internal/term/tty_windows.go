@@ -7,6 +7,7 @@ import (
 	"os"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -14,9 +15,9 @@ var (
 	kernel32           = syscall.NewLazyDLL("kernel32.dll")
 	procGetConsoleMode = kernel32.NewProc("GetConsoleMode")
 
-	msvcrt      = syscall.NewLazyDLL("msvcrt.dll")
-	procKbhit   = msvcrt.NewProc("_kbhit")
-	procGetwch  = msvcrt.NewProc("_getwch")
+	msvcrt     = syscall.NewLazyDLL("msvcrt.dll")
+	procKbhit  = msvcrt.NewProc("_kbhit")
+	procGetwch = msvcrt.NewProc("_getwch")
 )
 
 func isTerminal(f *os.File) bool {
@@ -73,6 +74,8 @@ func startRawKeyReader(ctx context.Context) (<-chan []byte, func(), bool) {
 					default:
 						if ch < 128 {
 							seq = []byte{byte(ch)}
+						} else if utf8.ValidRune(rune(ch)) {
+							seq = utf8.AppendRune(nil, rune(ch))
 						} else {
 							continue
 						}

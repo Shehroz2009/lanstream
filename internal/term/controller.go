@@ -8,9 +8,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"lanstream/internal/player"
 	"lanstream/internal/sysaudio"
+)
+
+type termInputMode int
+
+const (
+	modeNormal termInputMode = iota
+	modeJump
+	modeSearch
+	modeCommand
 )
 
 // Controller handles interactive server-side playback control from the terminal.
@@ -18,8 +28,8 @@ type Controller struct {
 	engine      *player.Engine
 	broadcaster *sysaudio.Broadcaster
 	onQuit      func()
-	jumping     bool
-	jumpBuf     string
+	inputMode   termInputMode
+	inputBuf    string
 }
 
 // NewController creates a terminal playback controller.
@@ -41,10 +51,10 @@ func (c *Controller) Run(ctx context.Context) {
 	defer restore()
 
 	if raw {
-		fmt.Println("Клавиши: [Space/p] пауза  [n] вперёд  [b] назад  [r/f] ±10с  [R/F] ±30с  [v/V] громкость  [m] mute  [k] качество  [s] смешать  [l] повтор  [0] сначала  [t] список  [g] трек#  [u] зрители  [1-9] доступ  [w] без токена  [x] забрать у всех  [q] выход")
+		fmt.Println("Клавиши: [Space/p] пауза  [n/b] трек  [r/f] ±10с  [R/F] ±30с  [v/V] громк.  [m] mute  [k] кач.  [s] смешать  [l] повтор  [0] сначала  [t] список  [g] трек#  [/] поиск  [:] команда  [u] зрители  [1-9] доступ  [w] без токена  [x] забрать  [q] выход")
 		c.runRawLoop(ctx, keyCh)
 	} else {
-		fmt.Println("Команды (Enter): p, n, b, +10/-10/+30/-30, vol <0-100>, m, k <preset>, s, l, 0, list, go <N>, users, grant <id>, revoke <id|all>, tokenless [on|off], status, q")
+		fmt.Println("Команды (Enter): p, n, b, +10/-10/+30/-30, vol <0-100>, m, k <preset>, s, l, 0, list, find <текст>, go <N>, users, grant <id>, revoke <id|all>, tokenless [on|off], status, q")
 		c.runLineLoop(ctx)
 	}
 }
@@ -90,37 +100,71 @@ func (c *Controller) runLineLoop(ctx context.Context) {
 	}
 }
 
-func (c *Controller) handleJumpKey(b byte) {
-	switch b {
-	case 27, 3: // Esc or Ctrl+C
-		c.jumping = false
-		c.jumpBuf = ""
-		fmt.Println("\nОтмена перехода.")
-	case '\r', '\n':
-		raw := strings.TrimSpace(c.jumpBuf)
-		c.jumping = false
-		c.jumpBuf = ""
-		fmt.Println()
-		if raw == "" {
-			return
-		}
-		n, err := strconv.Atoi(raw)
-		if err != nil {
-			fmt.Printf("Неверный номер трека: %q\n", raw)
-			return
-		}
-		c.jumpToTrack(n)
-	case 8, 127: // Backspace
-		if len(c.jumpBuf) > 0 {
-			c.jumpBuf = c.jumpBuf[:len(c.jumpBuf)-1]
-			fmt.Print("\b \b")
-		}
-	default:
-		if b >= '0' && b <= '9' && len(c.jumpBuf) < 6 {
-			c.jumpBuf += string(b)
-			fmt.Print(string(b))
+func (c *Controller) handlePromptSeq(seq []byte) bool {
+	if len(seq) == 0 {
+		return false
+	}
+	// Ignore ANSI escape sequences (e.g. arrow keys) inside prompts except bare Esc
+	if len(seq) >= 3 && seq[0] == 27 && seq[1] == '[' {
+		return false
+	}
+
+	for len(seq) > 0 && c.inputMode != modeNormal {
+		r, size := utf8.DecodeRune(seq)
+		seq = seq[size:]
+
+		switch r {
+		case 27, 3: // Esc or Ctrl+C
+			c.inputMode = modeNormal
+			c.inputBuf = ""
+			fmt.Println("\nОтмена.")
+			return false
+		case '\r', '\n':
+			mode := c.inputMode
+			raw := strings.TrimSpace(c.inputBuf)
+			c.inputMode = modeNormal
+			c.inputBuf = ""
+			fmt.Println()
+			if raw == "" {
+				return false
+			}
+			switch mode {
+			case modeJump:
+				n, err := strconv.Atoi(raw)
+				if err != nil {
+					fmt.Printf("Неверный номер трека: %q\n", raw)
+					return false
+				}
+				c.jumpToTrack(n)
+			case modeSearch:
+				c.searchPlaylist(raw)
+			case modeCommand:
+				return c.handleLineCommand(raw)
+			}
+			return false
+		case 8, 127: // Backspace
+			if len(c.inputBuf) > 0 {
+				_, lastSize := utf8.DecodeLastRuneInString(c.inputBuf)
+				c.inputBuf = c.inputBuf[:len(c.inputBuf)-lastSize]
+				fmt.Print("\b \b")
+			}
+		default:
+			if r < 32 {
+				continue
+			}
+			if c.inputMode == modeJump {
+				// Accept only digits so typing "go 25" safely jumps to #25 without triggering digit hotkeys
+				if r >= '0' && r <= '9' && len(c.inputBuf) < 6 {
+					c.inputBuf += string(r)
+					fmt.Print(string(r))
+				}
+			} else if utf8.RuneCountInString(c.inputBuf) < 120 {
+				c.inputBuf += string(r)
+				fmt.Print(string(r))
+			}
 		}
 	}
+	return false
 }
 
 func (c *Controller) handleKeySeq(seq []byte) bool {
@@ -128,14 +172,8 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		return false
 	}
 
-	if c.jumping {
-		for _, b := range seq {
-			c.handleJumpKey(b)
-			if !c.jumping {
-				break
-			}
-		}
-		return false
+	if c.inputMode != modeNormal {
+		return c.handlePromptSeq(seq)
 	}
 
 	// Handle ANSI arrow keys: ESC [ C (right), ESC [ D (left), ESC [ A (up), ESC [ B (down)
@@ -200,10 +238,23 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		if snap.Mode != player.ModeMedia || len(snap.Queue) == 0 {
 			fmt.Println("\rПереход по номеру доступен только в режиме плейлиста.")
 		} else {
-			c.jumping = true
-			c.jumpBuf = ""
+			c.inputMode = modeJump
+			c.inputBuf = ""
 			fmt.Printf("\rПерейти к треку (1–%d, Enter, Esc=отмена): ", len(snap.Queue))
 		}
+	case '/':
+		snap := c.engine.Snapshot()
+		if snap.Mode != player.ModeMedia || len(snap.Queue) == 0 {
+			fmt.Println("\rПоиск доступен только в режиме плейлиста.")
+		} else {
+			c.inputMode = modeSearch
+			c.inputBuf = ""
+			fmt.Print("\rПоиск по плейлисту (Enter, Esc=отмена): /")
+		}
+	case ':':
+		c.inputMode = modeCommand
+		c.inputBuf = ""
+		fmt.Print("\rКоманда (например go 25, vol 60, find rock): :")
 	case 'w', 'W':
 		snap := c.engine.ToggleTokenlessGranted()
 		c.printTokenlessStatus(snap.TokenlessGranted)
@@ -213,7 +264,7 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		n := c.engine.RevokeAllViewers()
 		fmt.Printf("\rУправление отозвано у всех зрителей (%d)\n", n)
 	case 'h', '?':
-		fmt.Println("\n[Space/p] пауза  [n/b] трек  [r/f] ±10с  [R/F] ±30с  [v/V или ,/.] громкость ±10%  [m] mute  [k] качество  [s] смешать  [l] повтор  [0] сначала  [t] список  [g] трек#  [u] зрители  [1-9] доступ  [w] без токена для допущенных  [x] забрать у всех  [q] выход")
+		fmt.Println("\n[Space/p] пауза  [n/b] трек  [r/f] ±10с  [R/F] ±30с  [v/V или ,/.] громкость ±10%  [m] mute  [k] качество  [s] смешать  [l] повтор  [0] сначала  [t] список  [g] трек#  [/] поиск  [:] команда  [u] зрители  [1-9] доступ  [w] без токена для допущенных  [x] забрать у всех  [q] выход")
 	case 'q', 'Q', 3: // q or Ctrl+C
 		if c.onQuit != nil {
 			c.onQuit()
@@ -283,6 +334,12 @@ func (c *Controller) handleLineCommand(line string) bool {
 		c.apply(c.engine.Restart(), "С начала")
 	case "t", "list", "ls", "queue", "tracks":
 		c.printPlaylist()
+	case "find", "search", "/":
+		if len(parts) >= 2 {
+			c.searchPlaylist(strings.Join(parts[1:], " "))
+		} else {
+			fmt.Println("Использование: find <текст>")
+		}
 	case "g", "go", "track", "jump":
 		if len(parts) >= 2 {
 			if n, err := strconv.Atoi(strings.TrimPrefix(parts[1], "#")); err == nil {
@@ -347,7 +404,7 @@ func (c *Controller) handleLineCommand(line string) bool {
 		}
 		return true
 	default:
-		fmt.Printf("Неизвестная команда %q. Доступно: p, n, b, +10, -10, vol <0-100>, mute, quality <original|720p|480p|360p|audio>, s, l, 0, list, go <N>, users, grant <id>, revoke <id|all>, tokenless [on|off], status, q\n", line)
+		fmt.Printf("Неизвестная команда %q. Доступно: p, n, b, +10, -10, vol <0-100>, mute, quality <original|720p|480p|360p|audio>, s, l, 0, list, find <текст>, go <N>, users, grant <id>, revoke <id|all>, tokenless [on|off], status, q\n", line)
 	}
 	return false
 }
@@ -369,6 +426,45 @@ func (c *Controller) printPlaylist() {
 			dur = formatSec(t.Duration)
 		}
 		fmt.Printf("  %s %2d. %s [%s]\n", marker, i+1, t.Title, dur)
+	}
+}
+
+func (c *Controller) searchPlaylist(query string) {
+	snap := c.engine.Snapshot()
+	if snap.Mode != player.ModeMedia || len(snap.Queue) == 0 {
+		fmt.Println("\rПоиск доступен только в режиме плейлиста.")
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return
+	}
+	var matches []int
+	for i, t := range snap.Queue {
+		hay := strings.ToLower(t.Title + " " + t.Artist + " " + t.FileName)
+		if strings.Contains(hay, q) {
+			matches = append(matches, i)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		fmt.Printf("\rНичего не найдено по запросу %q.\n", query)
+	case 1:
+		idx := matches[0]
+		t := snap.Queue[idx]
+		fmt.Printf("\rНайден единственный трек #%d: %s — переключаю...\n", idx+1, t.Title)
+		c.jumpToTrack(idx + 1)
+	default:
+		fmt.Printf("\rНайдено %d совпадений по запросу %q:\n", len(matches), query)
+		for _, idx := range matches {
+			t := snap.Queue[idx]
+			dur := "--:--"
+			if t.Duration > 0 {
+				dur = formatSec(t.Duration)
+			}
+			fmt.Printf("  #%d. %s [%s]\n", idx+1, t.Title, dur)
+		}
+		fmt.Println("Введите g и номер трека (или :go <N>) для перехода.")
 	}
 }
 

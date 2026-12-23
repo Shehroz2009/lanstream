@@ -197,7 +197,15 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 	var nativeErr error
 
 	if tryNative {
-		ns, err := startNativeCapture(ctx, b.opts.Device)
+		var (
+			ns  *nativeStream
+			err error
+		)
+		if pipePath, isPipe := detectPipeDevice(b.opts.Device); isPipe {
+			ns, err = startPCMPipe(pipePath)
+		} else {
+			ns, err = startNativeCapture(ctx, b.opts.Device)
+		}
 		if err == nil {
 			b.mu.Lock()
 			b.backendName = ns.BackendName
@@ -256,6 +264,43 @@ func (b *Broadcaster) Start(parentCtx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func detectPipeDevice(dev string) (string, bool) {
+	trimmed := strings.TrimSpace(dev)
+	if trimmed == "" {
+		return "", false
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "pipe:") {
+		p := strings.TrimSpace(trimmed[5:])
+		if p != "" {
+			return p, true
+		}
+		return "", false
+	}
+	if info, err := os.Stat(trimmed); err == nil && (info.Mode()&os.ModeNamedPipe) != 0 {
+		return trimmed, true
+	}
+	return "", false
+}
+
+func startPCMPipe(path string) (*nativeStream, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось открыть PCM FIFO %q: %w", path, err)
+	}
+	reader := newWAVStripReader(f)
+	return &nativeStream{
+		Reader:      reader,
+		SampleRate:  48000,
+		Channels:    2,
+		BackendName: "pcm-pipe",
+		DisplayName: fmt.Sprintf("Raw PCM Pipe (%s, 48kHz stereo s16le)", path),
+		SetupHint:   "Поток читается как stereo s16le 48kHz PCM (либо WAV — заголовок будет снят автоматически).",
+		Cleanup: func() {
+			_ = reader.Close()
+		},
+	}, nil
 }
 
 func (b *Broadcaster) startRawPCM(ns *nativeStream) {

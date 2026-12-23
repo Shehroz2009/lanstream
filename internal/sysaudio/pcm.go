@@ -5,8 +5,46 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 )
+
+type wavStripReader struct {
+	r       io.ReadCloser
+	checked bool
+	pending []byte
+}
+
+func newWAVStripReader(r io.ReadCloser) io.ReadCloser {
+	return &wavStripReader{r: r}
+}
+
+func (w *wavStripReader) Read(p []byte) (int, error) {
+	if len(w.pending) > 0 {
+		n := copy(p, w.pending)
+		w.pending = w.pending[n:]
+		return n, nil
+	}
+	if !w.checked {
+		buf := make([]byte, 4096)
+		n, err := w.r.Read(buf)
+		if n > 0 {
+			w.checked = true
+			stripped := StripWAVHeaderIfPresent(buf[:n])
+			copied := copy(p, stripped)
+			if copied < len(stripped) {
+				w.pending = append(w.pending[:0], stripped[copied:]...)
+			}
+			return copied, err
+		}
+		return 0, err
+	}
+	return w.r.Read(p)
+}
+
+func (w *wavStripReader) Close() error {
+	return w.r.Close()
+}
 
 var (
 	ksSubtypePCM = []byte{

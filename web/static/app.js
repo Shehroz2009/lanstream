@@ -161,6 +161,7 @@
   let isHost = false;
   let canControl = false;
   let tokenlessGranted = false;
+  let wasUnlockedOnControl = false;
   let permissionsInitialized = false;
   let activeEventSource = null;
   let viewersCache = [];
@@ -194,6 +195,18 @@
   function maybeAutoRedirectToControl() {
     if (!isControlRoute && !isExplicitViewMode && canOpenControlStudio()) {
       window.location.replace("/control");
+      return true;
+    }
+    return false;
+  }
+
+  function maybeRedirectOutOfControl() {
+    if (isControlRoute && !isHost && wasUnlockedOnControl && !(canControl && tokenlessGranted)) {
+      const msg = !canControl
+        ? "Хост отозвал доступ к управлению"
+        : "Хост включил требование токена для /control";
+      try { sessionStorage.setItem("lanstream_notice", msg); } catch {}
+      window.location.replace("/");
       return true;
     }
     return false;
@@ -893,6 +906,7 @@
     }
     if (prevTokenless !== tokenlessGranted) {
       updateHostVisibility();
+      if (maybeRedirectOutOfControl()) return;
       if (maybeAutoRedirectToControl()) return;
     }
     renderUI();
@@ -912,6 +926,7 @@
     canControl = nextCanControl;
     permissionsInitialized = true;
     updateHostVisibility();
+    if (maybeRedirectOutOfControl()) return;
     if (maybeAutoRedirectToControl()) return;
     renderQueue();
   }
@@ -1425,6 +1440,9 @@
     }
     if (isControlRoute) {
       const tokenlessViewer = !isHost && canControl && tokenlessGranted;
+      if (tokenlessViewer) {
+        wasUnlockedOnControl = true;
+      }
       const unlocked = isHost || tokenlessViewer;
       el.roleBadge.textContent = tokenlessViewer ? "Управление без токена" : "Пульт хоста";
       el.roleBadge.hidden = false;
@@ -1487,6 +1505,14 @@
     setupToolbarFallback();
     setupSwitchFallback();
     wireEvents();
+
+    try {
+      const notice = sessionStorage.getItem("lanstream_notice");
+      if (notice) {
+        sessionStorage.removeItem("lanstream_notice");
+        showToast(notice);
+      }
+    } catch {}
 
     try {
       const whoParams = new URLSearchParams();

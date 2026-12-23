@@ -23,7 +23,7 @@ import (
 	"lanstream/web"
 )
 
-const version = "1.3.0"
+const version = "1.3.1"
 
 func main() {
 	var (
