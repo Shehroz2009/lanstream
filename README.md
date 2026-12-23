@@ -1,125 +1,133 @@
 # LANStream
 
-Кроссплатформенный сервер живой трансляции аудио, видео и системного звука в локальной сети (Windows, macOS, Linux, Android, iOS).
+**English** | [Русский](README.ru.md)
 
-Любой участник сети открывает ссылку в браузере (ПК, Android, iPhone/iPad) и сразу попадает в **синхронизированный прямой эфир**, как на трансляции YouTube: видит, что сейчас играет, очередь треков и число зрителей. Управление воспроизведением доступно на стороне сервера — **прямо из терминала** (мгновенные горячие клавиши на Windows, macOS, Linux и Termux) или через **веб-пульт `/control`**.
+Cross-platform local network live streaming server for audio, video, and real-time system audio (Windows, macOS, Linux, Android, iOS).
 
-## Возможности (v1.3.1)
+Anyone on your LAN opens the link in a browser (desktop, Android, iPhone/iPad) and joins a **synchronized live broadcast**, just like a YouTube livestream: seeing what is currently playing, the upcoming queue, and the live viewer count. Playback is controlled from the server side — directly in the **terminal** (instant single-keypress hotkeys on Windows, macOS, Linux, and Termux) or through the **`/control` web studio**.
 
-- **Два режима трансляции:**
-  - **Медиа-эфир:** передайте локальный файл, папку (рекурсивно) или плейлист (`.m3u`, `.m3u8` с `#EXTINF` и вложенными папками, `.pls`, `.json`, `.txt`). Поддерживаются аудио (`.mp3`, `.flac`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.wma`, `.aiff`, `.weba`) и видео (`.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ts`, `.flv`, `.wmv`, `.3gp`, `.mpg`, `.mpeg`, `.mts`, `.m2ts`).
-  - **Опциональный HLS-режим (`--hls`) для локальных файлов:** живая трансляция `/hls/live.m3u8` (требуется FFmpeg) — удобно для VLC, mpv, Safari и Apple TV.
-  - **Системный звук (`--system-audio`) без FFmpeg по умолчанию:**
-    - Отдаёт прямой WAV-поток `/stream/live.wav` (и алиас `/audio`) без FFmpeg.
-    - Поддерживает прямой вход из PCM/WAV FIFO-пайпа (`--audio-device pipe:/tmp/audio.pcm`, stereo `s16le` 48 кГц; WAV-заголовок снимается автоматически).
-    - При `--stream-format mp3` (или в запасном режиме `--use-ffmpeg` / при авто-фолбеке) кодирует в `/stream/live.mp3` + HLS `/stream/hls/live.m3u8`.
-- **Динамический анти-кеш и качество:**
-  - HTTP 206 Range чанки рассчитываются по битрейту под `--chunk-seconds` (по умолчанию `5.0` сек) с `Cache-Control: no-store`.
-  - Регулировка громкости эфира на сервере (`0–100%` + mute) и снижение качества (`original`, `720p`, `480p`, `360p`, `audio`) глобально или локально для конкретного устройства.
-  - Встроенные CORS-заголовки (`*`) и `OPTIONS` preflight для сторонних плееров и виджетов.
-- **Права зрителей, режим без токена и автопереходы `/control`:**
-  - Хост может выдать управление конкретному зрителю.
-  - Переключатель **«Без токена для допущенных»** (в `/control` или клавиша `w` / команда `tokenless` в терминале) позволяет допущенным устройствам сразу заходить в `/control` без ввода токена.
-  - Уже открытый зритель при выдаче прав (когда режим без токена включён) **автоматически** перебрасывается в `/control`.
-  - При отзыве прав (или обратном включении требования токена) такого зрителя **автоматически** выкидывает обратно на `/` с уведомлением (хост с токеном остаётся).
-  - Кнопка «Эфир» ведёт на `/?view=1`, чтобы смотреть трансляцию без зацикливания.
-- **Ноль внешних Go-зависимостей:** собирается в один автономный бинарник со встроенным веб-интерфейсом.
+## Features (v1.3.1)
 
-## Быстрый старт
+- **Two broadcast modes:**
+  - **Local Media Broadcast:** pass a file, directory (recursive), or playlist (`.m3u`, `.m3u8` with `#EXTINF` titles and nested directories, `.pls`, `.json`, `.txt`). Supports audio (`.mp3`, `.flac`, `.wav`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.wma`, `.aiff`, `.weba`) and video (`.mp4`, `.m4v`, `.webm`, `.mov`, `.mkv`, `.avi`, `.ts`, `.flv`, `.wmv`, `.3gp`, `.mpg`, `.mpeg`, `.mts`, `.m2ts`).
+  - **Optional HLS Mode (`--hls`) for local media:** live `/hls/live.m3u8` stream via FFmpeg — ideal for VLC, mpv, Safari, and Apple TV.
+  - **System Audio (`--system-audio`) with zero-FFmpeg native capture by default:**
+    - Streams live WAV directly on `/stream/live.wav` (and `/audio` alias) with no FFmpeg required.
+    - Supports direct PCM/WAV FIFO pipe input (`--audio-device pipe:/tmp/audio.pcm`, stereo `s16le` 48 kHz; leading WAV headers are stripped automatically).
+    - With `--stream-format mp3` (or `--use-ffmpeg` / automatic fallback), encodes `/stream/live.mp3` + HLS `/stream/hls/live.m3u8`.
+- **Dynamic anti-cache streaming & quality control:**
+  - Bitrate-aware HTTP 206 Range chunks sized to `--chunk-seconds` (default `5.0s`) with `Cache-Control: no-store`.
+  - Server-side master volume (`0–100%` + mute) and live quality downgrading (`original`, `720p`, `480p`, `360p`, `audio`) globally or per viewer device.
+  - Built-in CORS headers (`*`) and `OPTIONS` preflight support for external players and widgets.
+- **Viewer permissions, tokenless mode & automatic `/control` redirects:**
+  - The host can grant or revoke playback control for individual connected viewers in real time.
+  - One-click **Tokenless for granted devices** toggle (in `/control`, or hotkey `w` / `tokenless` in the terminal) lets granted devices open `/control` without entering a token.
+  - Connected viewers who are granted access while tokenless mode is enabled are **automatically** redirected to `/control`.
+  - Revoking a viewer's permission (or re-enabling the token requirement) **automatically** redirects them back to `/` with a notification (while the host stays authenticated).
+  - The **Live** ("Эфир") button links to `/?view=1` so authorized users can watch without redirect loops.
+- **Zero external Go dependencies:** compiles into a single self-contained binary with an embedded web UI (`CGO_ENABLED=0`).
 
-### Запуск из исходников (требуется Go 1.24+)
+## Quick Start
+
+### Run from source (requires Go 1.24+)
 
 ```bash
-# Стримить папку с музыкой или видео
+# Stream a folder of music or videos
 go run ./cmd/lanstream ./music
 
-# Стримить фильм с HLS (/hls/live.m3u8)
+# Stream a movie with live HLS (/hls/live.m3u8)
 go run ./cmd/lanstream movie.mp4 --hls
 
-# Стримить плейлист с перемешиванием
+# Stream a playlist with shuffle and repeat
 go run ./cmd/lanstream playlist.m3u --shuffle --repeat all
 
-# Стримить все звуки системы (штатный захват без FFmpeg)
+# Stream all system audio (native zero-FFmpeg capture by default)
 go run ./cmd/lanstream --system-audio
 
-# Запасной прямой захват системного звука через FFmpeg
+# Fallback direct FFmpeg system audio capture
 go run ./cmd/lanstream --system-audio --use-ffmpeg
 
-# Посмотреть доступные аудио-устройства
+# List available audio capture devices
 go run ./cmd/lanstream --list-devices
 ```
 
-### Основные флаги
+### Key Flags
 
-| Флаг | По умолчанию | Описание |
+| Flag | Default | Description |
 |---|---|---|
-| `--system-audio`, `-s` | `false` | Захват всех звуков системы |
-| `--audio-backend` | `auto` | `auto` (штатный + фолбек на FFmpeg), `native`, `ffmpeg` |
-| `--use-ffmpeg` | `false` | Явно использовать старый прямой захват через FFmpeg |
-| `--stream-format` | `auto` | Формат живого потока: `auto`, `wav`, `mp3` |
-| `--audio-device` | — | Устройство захвата из `--list-devices` или FIFO `pipe:<путь>` |
-| `--audio-format` | — | Формат ввода FFmpeg (`pulse`, `alsa`, `avfoundation`, `dshow`) |
-| `--hls` | `false` | Включить HLS `/hls/live.m3u8` для локальных файлов (нужен FFmpeg) |
-| `--tokenless-granted` | `false` | Сразу пускать допущенных зрителей в `/control` без токена |
-| `--require-token-local` | `false` | Требовать токен даже при входе с этого компьютера |
-| `--chunk-seconds` | `5.0` | Длина Range-чанка буферизации (в секундах) |
-| `--volume` / `--quality` | `100` / `original` | Начальная громкость эфира и качество |
+| `--system-audio`, `-s` | `false` | Capture and broadcast live system audio |
+| `--audio-backend` | `auto` | `auto` (native + FFmpeg fallback), `native`, or `ffmpeg` |
+| `--use-ffmpeg` | `false` | Explicitly use legacy direct FFmpeg capture |
+| `--stream-format` | `auto` | Live system audio format: `auto`, `wav`, `mp3` |
+| `--audio-device` | — | Device from `--list-devices` or a FIFO pipe (`pipe:<path>`) |
+| `--audio-format` | — | Explicit FFmpeg input format (`pulse`, `alsa`, `avfoundation`, `dshow`) |
+| `--hls` | `false` | Enable live HLS (`/hls/live.m3u8`) for local media (requires FFmpeg) |
+| `--tokenless-granted` | `false` | Allow granted viewers into `/control` without a token on startup |
+| `--require-token-local` | `false` | Require the host token even from the server machine itself |
+| `--chunk-seconds` | `5.0` | HTTP Range chunk duration in seconds |
+| `--volume` / `--quality` | `100` / `original` | Initial broadcast master volume and quality preset |
 
-### Сборка бинарников под все платформы
+### Build Binaries for All Platforms
 
 ```bash
 chmod +x build.sh
 ./build.sh
 ```
 
-Скрипт соберёт готовые бинарники в `dist/`:
+Prebuilt binaries are generated in `dist/` (and published on [GitHub Releases](https://github.com/Shehroz2009/lanstream/releases)):
 - `lanstream-windows-amd64.exe`, `lanstream-windows-arm64.exe`
 - `lanstream-macos-apple-silicon`, `lanstream-macos-intel`
 - `lanstream-linux-amd64`, `lanstream-linux-arm64`
-- `lanstream-android-arm64` (нативный `GOOS=android` для Termux)
-- `lanstream-ios-ish-linux-386` (для iOS / iSH)
+- `lanstream-android-arm64` (native `GOOS=android` for Termux)
+- `lanstream-ios-ish-linux-386` (for iOS / iSH)
 
-## Настройка системного звука (`--system-audio`) по ОС
+## System Audio (`--system-audio`) by OS
 
-| ОС | Штатный захват (по умолчанию, без FFmpeg) | Права | Примечания и фолбек |
+| OS | Default Native Capture (No FFmpeg) | Privileges | Notes & Fallback |
 |---|---|---|---|
-| **Windows** | Нативный **WASAPI Loopback** (чистый Go/COM, Stereo Mix и VB-Cable не нужны) | Без админ-прав | Фолбек: FFmpeg `dshow` |
-| **Linux** | **`parec`** (PulseAudio/PipeWire `.monitor`) → **`pw-record`** → **`arecord`** | Без root | Фолбек: FFmpeg `pulse` / `alsa` |
-| **macOS 14.2+** | Нативный **Core Audio Process Tap** (через штатный `swift`, без BlackHole) | System Audio Recording | Фолбек: FFmpeg `avfoundation` (BlackHole) |
-| **Android (Termux)** | **`parec`** (`pkg install pulseaudio && pulseaudio --start`) → root **`tinycap` / `alsa_arecord` / `arecord`** | Без root (`parec`) или root | Без root Android не отдаёт выход других приложений (обычно микрофон/звук Termux). Для системного звука — root или `--audio-device pipe:<fifo>` |
-| **iOS (обычный)** | Ограничено песочницей (файлы/папки/плейлисты работают полностью) | — | — |
-| **iOS (jailbreak / root)** | **`parec` / `rec`** (Procursus) под root/sudo/su, либо **`pipe:<fifo>`** | root | Фолбек: FFmpeg `avfoundation :0`. Для перехвата вывода других приложений направьте PCM из твика `mediaserverd` в FIFO (`--audio-device pipe:/tmp/lanstream.pcm`) |
+| **Windows** | Pure-Go COM **WASAPI Loopback** (no Stereo Mix, no VB-Cable) | Standard user | Fallback: FFmpeg `dshow` |
+| **Linux** | **`parec`** (PulseAudio/PipeWire `.monitor`) → **`pw-record`** → **`arecord`** | No root | Fallback: FFmpeg `pulse` / `alsa` |
+| **macOS 14.2+** | Native **Core Audio Process Tap** (via built-in `swift`, no BlackHole) | System Audio Recording permission | Fallback: FFmpeg `avfoundation` (BlackHole) |
+| **Android (Termux)** | **`parec`** (`pkg install pulseaudio && pulseaudio --start`) → root **`tinycap` / `alsa_arecord` / `arecord`** | No root (`parec`) or root | Without root, Android restricts capturing other apps' output (typically mic/Termux audio only). For system output, use root or `--audio-device pipe:<fifo>` |
+| **iOS (stock)** | Blocked by iOS sandbox (local files, folders, and playlists work fully) | — | — |
+| **iOS (jailbroken / root)** | **`parec` / `rec`** (Procursus) via root/`sudo`/`su`, or **`pipe:<fifo>`** | root | Fallback: FFmpeg `avfoundation :0`. To capture other apps' output, pipe PCM from a `mediaserverd` tweak into a FIFO (`--audio-device pipe:/tmp/lanstream.pcm`) |
 
-## Управление с сервера
+## Server-Side Control
 
-### Горячие клавиши в терминале (мгновенно на Windows, macOS, Linux, Termux)
+### Instant Terminal Hotkeys (Windows, macOS, Linux, Termux)
 
-| Клавиша / команда | Действие |
+| Key / Command | Action |
 |---|---|
-| `Space` / `p` | Пауза / Воспроизведение |
-| `n` / `↑` | Следующий трек |
-| `b` / `↓` | Предыдущий трек |
-| `f` / `→` / `+` | Перемотка вперёд +10 сек (`F` — +30 сек) |
-| `r` / `←` / `-` | Перемотка назад −10 сек (`R` — −30 сек) |
-| `v` / `,` и `V` / `.` | Громкость эфира −10% / +10% |
-| `m` | Заглушить / включить звук эфира (mute) |
-| `k` | Переключить качество (`original` → `720p` → `480p` → `360p` → `audio`) |
-| `s` | Перемешать (Shuffle) вкл/выкл |
-| `l` | Повтор: `off` → `all` → `one` |
-| `0` | Перемотать текущий трек в начало |
-| `t` (`list`) | Показать весь нумерованный плейлист с длительностью |
-| `g` (`go <N>`) | Ввод номера трека (в instant-режиме принимает только цифры, поэтому случайное `go 25` безопасно) |
-| `/` (`find <текст>`) | Поиск по плейлисту (включая кириллицу на Windows; если 1 совпадение — сразу включает) |
-| `:` | Режим команды в instant-терминале (`:go 25`, `:vol 60`, `:seek 120`, `:find rock`) |
-| `u` (`users`) | Показать список подключённых зрителей |
-| `1`–`9` (`grant <id>` / `revoke <id>`) | Выдать или забрать управление у зрителя |
-| `w` (`tokenless [on\|off]`) | Вкл/выкл вход в `/control` без токена для допущенных |
-| `x` (`revoke all`) | Забрать управление у всех зрителей |
-| `q` | Остановить сервер |
+| `Space` / `p` | Play / Pause |
+| `n` / `↑` | Next track |
+| `b` / `↓` | Previous track |
+| `f` / `→` / `+` | Seek forward +10s (`F` for +30s) |
+| `r` / `←` / `-` | Seek backward −10s (`R` for −30s) |
+| `v` / `,` and `V` / `.` | Master volume −10% / +10% |
+| `m` | Mute / unmute broadcast |
+| `k` | Cycle quality (`original` → `720p` → `480p` → `360p` → `audio`) |
+| `s` | Toggle shuffle |
+| `l` | Cycle repeat: `off` → `all` → `one` |
+| `0` | Restart current track from 00:00 |
+| `t` (`list`) | Print the full numbered playlist with durations |
+| `g` (`go <N>`) | Jump to track `#N` (in instant mode, accepts digits only so typing `go 25` is safe) |
+| `/` (`find <query>`) | Search the playlist (full UTF-8 support including Cyrillic on Windows; jumps immediately on a single match) |
+| `:` | Command prompt inside instant mode (`:go 25`, `:vol 60`, `:seek 120`, `:find rock`) |
+| `u` (`users`) | List connected viewers |
+| `1`–`9` (`grant <id>` / `revoke <id>`) | Grant or revoke playback control for a viewer |
+| `w` (`tokenless [on\|off]`) | Toggle tokenless `/control` access for granted viewers |
+| `x` (`revoke all`) | Revoke control from all viewers |
+| `q` | Stop the server |
 
-### Веб-пульт `/control`
+### Web Control Studio (`/control`)
 
-- При входе с самого сервера (`http://localhost:8080` или `http://<LAN-IP>:8080`) выполняется автоматический переход в `/control`.
-- В блоке **«Зрители и права управления»** есть переключатель **«Без токена для допущенных»**: уже открытые зрители при получении доступа автоматически попадают в `/control`, а при отзыве прав или отключении режима — автоматически возвращаются на `/`.
-- Управление списком зрителей остаётся только у хоста.
-- Кнопка **«Эфир»** открывает `/?view=1` (режим зрителя без автоперехода обратно).
+- Opening `http://localhost:8080` or `http://<LAN-IP>:8080` from the server machine automatically redirects to `/control`.
+- Under **Viewers & Permissions**, toggle **Tokenless for granted devices** so granted viewers are automatically redirected into `/control` without entering a token — and automatically returned to `/` if access is revoked or the toggle is turned off.
+- Viewer management remains strictly host-only.
+- Clicking the **Live** link opens `/?view=1` to watch as a viewer without redirecting back.
+
+## Support
+
+If you find LANStream useful, you can support its development:
+
+<a href="https://www.buymeacoffee.com/shehroz2009"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=shehroz2009&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" /></a>
