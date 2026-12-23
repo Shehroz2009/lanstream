@@ -130,4 +130,4 @@ Prebuilt binaries are generated in `dist/` (and published on [GitHub Releases](h
 
 If you find LANStream useful, you can support its development:
 
-<a href="https://www.buymeacoffee.com/shehroz2009"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=shehroz2009&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" /></a>
+<a href="https://www.buymeacoffee.com/shehroz2009" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"></a>
