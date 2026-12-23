@@ -224,7 +224,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	keepalive := time.NewTicker(15 * time.Second)
+	keepalive := time.NewTicker(5 * time.Second)
 	defer keepalive.Stop()
 
 	ctx := r.Context()
@@ -256,13 +256,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case <-keepalive.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if !sendEvent("ping", map[string]any{"serverTimeMs": time.Now().UnixMilli()}) {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
+
+const (
+	audioRangeChunkBytes int64 = 256 * 1024  // 256 KB (~8-10s of audio) so browsers never pre-download whole tracks
+	videoRangeChunkBytes int64 = 1024 * 1024 // 1 MB (~3-5s of video)
+)
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/media/")
@@ -302,10 +306,110 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", track.MimeType)
+	maxChunk := audioRangeChunkBytes
+	if track.Kind == media.KindVideo {
+		maxChunk = videoRangeChunkBytes
+	}
+	serveStreamingRange(w, r, f, info.Size(), track.MimeType, maxChunk)
+}
+
+// serveStreamingRange streams media in small capped HTTP 206 chunks with no browser caching.
+func serveStreamingRange(w http.ResponseWriter, r *http.Request, f *os.File, size int64, mimeType string, maxChunk int64) {
+	w.Header().Set("Content-Type", mimeType)
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-	http.ServeContent(w, r, track.FileName, info.ModTime(), f)
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+
+	if size <= 0 {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
+	if rangeHdr == "" {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, f)
+		}
+		return
+	}
+
+	start, end, ok := parseSingleByteRange(rangeHdr, size, maxChunk)
+	if !ok {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	sendByteRange(w, r, f, start, end, size)
+}
+
+func parseSingleByteRange(rangeHdr string, size, maxChunk int64) (int64, int64, bool) {
+	if !strings.HasPrefix(rangeHdr, "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimPrefix(rangeHdr, "bytes=")
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = spec[:comma]
+	}
+	spec = strings.TrimSpace(spec)
+	startStr, endStr, hasDash := strings.Cut(spec, "-")
+	if !hasDash {
+		return 0, 0, false
+	}
+
+	var start, end int64
+	if startStr == "" {
+		// Suffix range: bytes=-N (e.g. MP4 moov atom at EOF)
+		suffixLen, err := strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+		if err != nil || suffixLen <= 0 {
+			return 0, 0, false
+		}
+		if suffixLen > size {
+			suffixLen = size
+		}
+		start = size - suffixLen
+		end = size - 1
+	} else {
+		var err error
+		start, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+		if err != nil || start < 0 || start >= size {
+			return 0, 0, false
+		}
+		if strings.TrimSpace(endStr) == "" {
+			end = min(size-1, start+maxChunk-1)
+		} else {
+			end, err = strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+			if err != nil || end < start {
+				return 0, 0, false
+			}
+			if end >= size {
+				end = size - 1
+			}
+		}
+	}
+
+	// Cap maximum chunk size per request so the browser cannot pre-buffer whole files
+	if maxChunk > 0 && end-start+1 > maxChunk {
+		end = start + maxChunk - 1
+	}
+	return start, end, true
+}
+
+func sendByteRange(w http.ResponseWriter, r *http.Request, f *os.File, start, end, size int64) {
+	length := end - start + 1
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(http.StatusPartialContent)
+	if r.Method == http.MethodHead {
+		return
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return
+	}
+	_, _ = io.CopyN(w, f, length)
 }
 
 func (s *Server) streamTranscodedTrack(w http.ResponseWriter, r *http.Request, track media.Track, startSec float64) {

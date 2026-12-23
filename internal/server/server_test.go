@@ -197,3 +197,53 @@ func TestViewerGrantAndRevokePermissions(t *testing.T) {
 		t.Fatalf("expected 403 after revoke-all, got %d", rec.Code)
 	}
 }
+
+func TestMediaStreamingRangeCapAndNoCache(t *testing.T) {
+	dir := t.TempDir()
+	bigAudio := filepath.Join(dir, "big.mp3")
+	totalSize := 1024 * 1024 // 1 MB
+	if err := os.WriteFile(bigAudio, bytes.Repeat([]byte("X"), totalSize), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := player.NewEngine(player.Config{
+		Mode: player.ModeMedia,
+		Tracks: []media.Track{
+			{ID: 0, Path: bigAudio, FileName: "big.mp3", Title: "Big", Kind: media.KindAudio, MimeType: "audio/mpeg", Duration: 180},
+		},
+		AutoPlay: true,
+	})
+	defer eng.Close()
+
+	srv := New(Config{
+		Engine:   eng,
+		StaticFS: web.StaticFS(),
+		Port:     8080,
+	})
+
+	// Open-ended Range: bytes=0- must be capped to audioRangeChunkBytes (256 KB) and have no-store
+	req := httptest.NewRequest(http.MethodGet, "/api/media/0", nil)
+	req.Header.Set("Range", "bytes=0-")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206, got %d", rec.Code)
+	}
+	if int64(rec.Body.Len()) != audioRangeChunkBytes {
+		t.Fatalf("expected capped chunk %d bytes, got %d", audioRangeChunkBytes, rec.Body.Len())
+	}
+	cc := rec.Header().Get("Cache-Control")
+	if !bytes.Contains([]byte(cc), []byte("no-store")) {
+		t.Fatalf("expected Cache-Control no-store, got %q", cc)
+	}
+
+	// Suffix range bytes=-512 must return last 512 bytes (needed for MP4 moov atom)
+	req = httptest.NewRequest(http.MethodGet, "/api/media/0", nil)
+	req.Header.Set("Range", "bytes=-512")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || rec.Body.Len() != 512 {
+		t.Fatalf("expected 206 with 512 suffix bytes, got %d len=%d", rec.Code, rec.Body.Len())
+	}
+}

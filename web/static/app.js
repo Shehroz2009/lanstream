@@ -122,6 +122,10 @@
   let hasFFmpeg = false;
   let lanUrls = [];
   let state = null;
+  let lastStateVersion = 0;
+  let lastServerSignalMs = 0;
+  let lastEndFetchMs = 0;
+  let activeLoadToken = 0;
   let serverOffsetMs = 0;
   let currentTrackID = null;
   let currentMode = null;
@@ -269,6 +273,14 @@
     }
   }
 
+  function resetMediaElement(m) {
+    m.pause();
+    if (m.getAttribute("src")) {
+      m.removeAttribute("src");
+      m.load(); // Immediately aborts in-flight download and drops buffered chunks
+    }
+  }
+
   function syncMediaPlayback(forceResync = false) {
     if (!state) return;
 
@@ -279,8 +291,9 @@
 
     const track = state.currentTrack;
     if (!track) {
-      el.audio.pause();
-      el.video.pause();
+      resetMediaElement(el.audio);
+      resetMediaElement(el.video);
+      currentTrackID = null;
       return;
     }
 
@@ -288,11 +301,7 @@
     const active = isVideo ? el.video : el.audio;
     const inactive = isVideo ? el.audio : el.video;
 
-    inactive.pause();
-    if (inactive.getAttribute("src")) {
-      inactive.removeAttribute("src");
-      inactive.load();
-    }
+    resetMediaElement(inactive);
 
     el.video.hidden = !isVideo;
     el.audioStage.hidden = isVideo;
@@ -305,9 +314,15 @@
     if (trackChanged || (needsTranscode && forceResync)) {
       currentTrackID = track.id;
       currentMode = state.mode;
+      const myToken = ++activeLoadToken;
+
+      // Hard-reset element first so old cached/buffered track is dropped immediately
+      resetMediaElement(active);
+
+      const cacheBust = `v=${state.version}&t=${Date.now()}`;
       const srcUrl = needsTranscode
-        ? `/api/media/${track.id}?transcode=1&start=${targetPos.toFixed(1)}&v=${state.version}`
-        : `/api/media/${track.id}`;
+        ? `/api/media/${track.id}?transcode=1&start=${targetPos.toFixed(1)}&${cacheBust}`
+        : `/api/media/${track.id}?${cacheBust}`;
       active.dataset.transcoded = needsTranscode ? "1" : "0";
       active.dataset.transcodeOffset = needsTranscode ? String(targetPos) : "0";
       active.src = srcUrl;
@@ -315,21 +330,40 @@
 
       if (!needsTranscode) {
         const seekOnceReady = () => {
+          if (myToken !== activeLoadToken || !state || !state.currentTrack || state.currentTrack.id !== track.id) {
+            return;
+          }
           if (Number.isFinite(active.duration) && active.duration > 0) {
             reportDuration(track.id, active.duration);
           }
           const target = expectedPosition();
-          if (target > 0.4 && (!Number.isFinite(active.duration) || target < active.duration - 0.5)) {
+          const dur = Number.isFinite(active.duration) && active.duration > 0 ? active.duration : (track.duration || 0);
+          if (target > 0.4 && (dur <= 0 || target < dur - 0.6)) {
             try { active.currentTime = target; } catch {}
           }
         };
         active.addEventListener("loadedmetadata", seekOnceReady, { once: true });
       }
     } else if (!needsTranscode) {
+      const dur = track.duration > 0
+        ? track.duration
+        : (Number.isFinite(active.duration) && active.duration > 0 ? active.duration : 0);
+      const atEnd = active.ended || (dur > 0 && targetPos >= dur - 0.5);
+
+      if (atEnd) {
+        // Never seek to EOF or restart a finished cached track; fetch fresh state from server instead
+        if (state.playing && Date.now() - lastEndFetchMs > 1200) {
+          lastEndFetchMs = Date.now();
+          fetchState();
+        }
+        return;
+      }
+
       const drift = Math.abs((active.currentTime || 0) - targetPos);
       if (forceResync || drift > 1.35) {
         if (active.readyState >= 1) {
-          try { active.currentTime = targetPos; } catch {}
+          const safeTarget = dur > 1 ? Math.min(targetPos, dur - 0.6) : targetPos;
+          try { active.currentTime = Math.max(0, safeTarget); } catch {}
         }
       }
     }
@@ -340,6 +374,13 @@
     }
 
     if (state.playing) {
+      if (active.ended) {
+        if (Date.now() - lastEndFetchMs > 1200) {
+          lastEndFetchMs = Date.now();
+          fetchState();
+        }
+        return;
+      }
       if (active.paused) {
         tryPlay(active);
       }
@@ -699,6 +740,11 @@
   }
 
   function applySnapshot(snap) {
+    if (state && state.startedAtMs === snap.startedAtMs && snap.version < lastStateVersion) {
+      return;
+    }
+    lastStateVersion = snap.version || 0;
+    lastServerSignalMs = Date.now();
     serverOffsetMs = snap.serverTimeMs - Date.now();
     state = snap;
     renderUI();
@@ -722,7 +768,7 @@
 
   async function fetchState() {
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
+      const res = await fetch(`/api/state?t=${Date.now()}`, { cache: "no-store" });
       if (res.ok) {
         const snap = await res.json();
         applySnapshot(snap);
@@ -750,11 +796,25 @@
 
     es.addEventListener("open", () => {
       sseConnected = true;
+      lastServerSignalMs = Date.now();
       el.connectionPill.hidden = true;
+    });
+
+    es.addEventListener("ping", (ev) => {
+      sseConnected = true;
+      lastServerSignalMs = Date.now();
+      el.connectionPill.hidden = true;
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && data.serverTimeMs) {
+          serverOffsetMs = data.serverTimeMs - Date.now();
+        }
+      } catch {}
     });
 
     es.addEventListener("state", (ev) => {
       sseConnected = true;
+      lastServerSignalMs = Date.now();
       el.connectionPill.hidden = true;
       try {
         const snap = JSON.parse(ev.data);
@@ -763,12 +823,14 @@
     });
 
     es.addEventListener("permissions", (ev) => {
+      lastServerSignalMs = Date.now();
       try {
         handlePermissionUpdate(JSON.parse(ev.data));
       } catch {}
     });
 
     es.addEventListener("viewers", (ev) => {
+      lastServerSignalMs = Date.now();
       try {
         renderViewers(JSON.parse(ev.data));
       } catch {}
@@ -900,12 +962,14 @@
       applyLocalVolume();
     });
 
-    el.btnResync.addEventListener("click", () => {
+    el.btnResync.addEventListener("click", async () => {
+      await fetchState();
       syncMediaPlayback(true);
       showToast("Синхронизировано с эфиром");
     });
 
-    el.livePill.addEventListener("click", () => {
+    el.livePill.addEventListener("click", async () => {
+      await fetchState();
       syncMediaPlayback(true);
       showToast("Переход в прямой эфир");
     });
@@ -947,6 +1011,7 @@
       m.addEventListener("ended", () => {
         if (state && state.mode === "media" && state.currentTrack) {
           reportEnded(state.currentTrack.id);
+          setTimeout(() => fetchState(), 180);
         }
       });
     });
@@ -1194,14 +1259,31 @@
 
     setInterval(updateClockDisplays, 500);
     setInterval(() => {
-      if (!sseConnected) {
+      const staleMs = Date.now() - lastServerSignalMs;
+      if (!sseConnected || staleMs > 10000) {
         fetchState();
         if (isHost && isControlRoute) fetchHostViewers();
+        if (staleMs > 12500) {
+          connectSSE();
+        }
       }
       if (state && state.playing && state.mode === "media" && userUnlocked) {
         syncMediaPlayback(false);
       }
     }, 2500);
+
+    const recoverConnection = () => {
+      fetchState();
+      if (isHost && isControlRoute) fetchHostViewers();
+      if (!sseConnected || Date.now() - lastServerSignalMs > 8000) {
+        connectSSE();
+      }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) recoverConnection();
+    });
+    window.addEventListener("focus", recoverConnection);
+    window.addEventListener("online", recoverConnection);
 
     requestAnimationFrame(drawVisualizer);
   }
