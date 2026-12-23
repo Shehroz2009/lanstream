@@ -108,6 +108,15 @@
           </div>
 
           <div class="stage-bar-right">
+            <label class="sr-only" for="local-quality">Качество потока</label>
+            <select id="local-quality" class="stage-select" title="Качество потока для этого устройства" hidden>
+              <option value="auto">Авто</option>
+              <option value="original">Ориг</option>
+              <option value="720p">720p</option>
+              <option value="480p">480p</option>
+              <option value="360p">360p</option>
+              <option value="audio">Звук</option>
+            </select>
             <button type="button" id="btn-resync" class="icon-btn resync-btn" aria-label="Синхронизироваться с эфиром" title="Синхронизироваться с сервером">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
@@ -140,6 +149,8 @@
           <div class="stream-meta">
             <span id="track-artist" class="track-artist"></span>
             <span id="track-kind-tag" class="meta-tag">AUDIO</span>
+            <span id="server-quality-tag" class="meta-tag" hidden>720p</span>
+            <span id="server-vol-tag" class="meta-tag" hidden>Звук: 100%</span>
             <span id="stream-uptime" class="meta-dim tabular"></span>
             <button type="button" id="btn-viewer-name" class="meta-action-btn" hidden>Представиться</button>
           </div>
@@ -171,16 +182,28 @@
             <h2>Управление эфиром</h2>
             <span id="host-controls-hint" class="host-hint">Изменения синхронизируются у всех зрителей</span>
           </div>
-          <div class="rate-selector">
-            <label for="rate-select" class="rate-label">Скорость</label>
-            <select id="rate-select" class="select-input">
-              <option value="0.5">0.5×</option>
-              <option value="0.75">0.75×</option>
-              <option value="1" selected>1.0×</option>
-              <option value="1.25">1.25×</option>
-              <option value="1.5">1.5×</option>
-              <option value="2">2.0×</option>
-            </select>
+          <div class="host-selects">
+            <div class="rate-selector">
+              <label for="quality-select" class="rate-label">Качество</label>
+              <select id="quality-select" class="select-input">
+                <option value="original">Оригинал</option>
+                <option value="720p">720p (HD)</option>
+                <option value="480p">480p (SD)</option>
+                <option value="360p">360p (эконом)</option>
+                <option value="audio">Только звук</option>
+              </select>
+            </div>
+            <div class="rate-selector">
+              <label for="rate-select" class="rate-label">Скорость</label>
+              <select id="rate-select" class="select-input">
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1.0×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2.0×</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -189,6 +212,24 @@
           <label class="sr-only" for="host-seek">Перемотка эфира</label>
           <input type="range" id="host-seek" class="range-slider seek-slider" min="0" max="100" step="0.5" value="0">
           <span id="scrub-total" class="tabular scrub-time">00:00</span>
+        </div>
+
+        <div class="host-volume-row">
+          <button type="button" id="ctrl-server-mute" class="ctrl-btn server-mute-btn" aria-pressed="false" aria-label="Заглушить звук эфира для всех" title="Заглушить эфир для всех (M)">
+            <svg id="srv-icon-vol-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+            <svg id="srv-icon-vol-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" hidden>
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <line x1="23" y1="9" x2="17" y2="15"></line>
+              <line x1="17" y1="9" x2="23" y2="15"></line>
+            </svg>
+          </button>
+          <label for="host-volume" class="host-vol-label">Громкость эфира</label>
+          <input type="range" id="host-volume" class="range-slider seek-slider" min="0" max="100" step="1" value="100" aria-valuetext="100%">
+          <span id="host-volume-val" class="tabular scrub-time host-vol-val">100%</span>
         </div>
 
         <div id="host-toolbar" class="host-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Кнопки управления эфиром">

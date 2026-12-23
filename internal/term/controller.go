@@ -153,13 +153,21 @@ func (c *Controller) handleKeySeq(seq []byte) bool {
 		c.apply(c.engine.CycleRepeat(), "Повтор")
 	case '0':
 		c.apply(c.engine.Restart(), "С начала")
+	case ',', 'v':
+		c.apply(c.engine.AdjustVolume(-10), "Громкость -10%")
+	case '.', 'V':
+		c.apply(c.engine.AdjustVolume(10), "Громкость +10%")
+	case 'm', 'M':
+		c.apply(c.engine.ToggleMute(), "Звук эфира вкл/выкл")
+	case 'k', 'K':
+		c.apply(c.engine.CycleQuality(), "Качество")
 	case 'u', 'U':
 		c.printViewers()
 	case 'x', 'X':
 		n := c.engine.RevokeAllViewers()
 		fmt.Printf("\rУправление отозвано у всех зрителей (%d)\n", n)
 	case 'h', '?':
-		fmt.Println("\n[Space/p] пауза  [n] вперёд  [b] назад  [←/→ или r/f] ±10с  [R/F] ±30с  [s] смешать  [l] повтор  [0] сначала  [u] зрители  [1-9] выдать/забрать доступ  [x] забрать у всех  [q] выход")
+		fmt.Println("\n[Space/p] пауза  [n/b] трек  [r/f] ±10с  [R/F] ±30с  [v/V или ,/.] громкость ±10%  [m] mute  [k] качество  [s] смешать  [l] повтор  [0] сначала  [u] зрители  [1-9] доступ  [x] забрать у всех  [q] выход")
 	case 'q', 'Q', 3: // q or Ctrl+C
 		if c.onQuit != nil {
 			c.onQuit()
@@ -196,6 +204,30 @@ func (c *Controller) handleLineCommand(line string) bool {
 			if sec, err := strconv.ParseFloat(parts[1], 64); err == nil {
 				c.apply(c.engine.Seek(sec), fmt.Sprintf("Перемотка на %.0fс", sec))
 			}
+		}
+	case "vol", "volume":
+		if len(parts) >= 2 {
+			if v, err := strconv.Atoi(strings.TrimSuffix(parts[1], "%")); err == nil {
+				c.apply(c.engine.SetVolume(v), fmt.Sprintf("Громкость %d%%", v))
+			}
+		} else {
+			fmt.Println("Использование: vol <0-100> | vol+ | vol-")
+		}
+	case "vol+":
+		c.apply(c.engine.AdjustVolume(10), "Громкость +10%")
+	case "vol-":
+		c.apply(c.engine.AdjustVolume(-10), "Громкость -10%")
+	case "m", "mute":
+		c.apply(c.engine.ToggleMute(), "Звук эфира вкл/выкл")
+	case "k", "quality", "qlt":
+		if len(parts) >= 2 {
+			if q, ok := player.ParseQuality(strings.ToLower(parts[1])); ok {
+				c.apply(c.engine.SetQuality(q), fmt.Sprintf("Качество: %s", q))
+			} else {
+				fmt.Println("Допустимые значения качества: original, 720p, 480p, 360p, audio")
+			}
+		} else {
+			c.apply(c.engine.CycleQuality(), "Качество")
 		}
 	case "s", "shuffle":
 		c.apply(c.engine.ToggleShuffle(), "Перемешать")
@@ -240,7 +272,7 @@ func (c *Controller) handleLineCommand(line string) bool {
 		}
 		return true
 	default:
-		fmt.Printf("Неизвестная команда %q. Доступно: p, n, b, +10, -10, s, l, 0, users, grant <id>, revoke <id|all>, status, q\n", line)
+		fmt.Printf("Неизвестная команда %q. Доступно: p, n, b, +10, -10, vol <0-100>, mute, quality <original|720p|480p|360p|audio>, s, l, 0, users, grant <id>, revoke <id|all>, status, q\n", line)
 	}
 	return false
 }
@@ -288,7 +320,7 @@ func viewerLabel(v player.ViewerInfo) string {
 
 func (c *Controller) apply(snap player.Snapshot, action string) {
 	if c.broadcaster != nil {
-		c.broadcaster.SetPaused(!snap.Playing)
+		c.broadcaster.SetPaused(!snap.Playing || snap.Muted)
 	}
 	printStatus(os.Stdout, snap, action)
 }
@@ -298,9 +330,13 @@ func printStatus(w io.Writer, snap player.Snapshot, action string) {
 	if !snap.Playing {
 		stateStr = "PAUSE"
 	}
+	volStr := fmt.Sprintf("%d%%", snap.Volume)
+	if snap.Muted {
+		volStr = "MUTE"
+	}
 	if snap.Mode == player.ModeSystemAudio {
-		fmt.Fprintf(w, "\r[%s] %s | Системный звук (%s) | Зрителей: %d\n",
-			stateStr, action, snap.SystemAudioDevice, snap.Viewers)
+		fmt.Fprintf(w, "\r[%s] %s | Системный звук (%s) | vol:%s | Зрителей: %d\n",
+			stateStr, action, snap.SystemAudioDevice, volStr, snap.Viewers)
 		return
 	}
 	title := "—"
@@ -313,9 +349,9 @@ func printStatus(w io.Writer, snap player.Snapshot, action string) {
 	if snap.Shuffle {
 		shuf = "ON"
 	}
-	fmt.Fprintf(w, "\r[%s] %s | #%d/%d %s (%s/%s) | shuffle:%s repeat:%s | зрителей:%d\n",
+	fmt.Fprintf(w, "\r[%s] %s | #%d/%d %s (%s/%s) | vol:%s q:%s shuffle:%s repeat:%s | зрителей:%d\n",
 		stateStr, action, snap.Cursor+1, len(snap.Queue), title,
-		formatSec(snap.Position), formatSec(dur), shuf, snap.Repeat, snap.Viewers)
+		formatSec(snap.Position), formatSec(dur), volStr, snap.Quality, shuf, snap.Repeat, snap.Viewers)
 }
 
 func formatSec(sec float64) string {

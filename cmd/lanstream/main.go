@@ -22,7 +22,7 @@ import (
 	"lanstream/web"
 )
 
-const version = "1.1.2"
+const version = "1.2.0"
 
 func main() {
 	var (
@@ -36,6 +36,8 @@ func main() {
 		title             string
 		shuffle           bool
 		repeat            string
+		volume            int
+		quality           string
 		startPaused       bool
 		recursive         bool
 		forceTranscode    bool
@@ -58,6 +60,8 @@ func main() {
 	flag.StringVar(&title, "title", "", "Название трансляции")
 	flag.BoolVar(&shuffle, "shuffle", false, "Включить перемешивание плейлиста при запуске")
 	flag.StringVar(&repeat, "repeat", "all", "Режим повтора: off, all, one")
+	flag.IntVar(&volume, "volume", 100, "Начальная громкость эфира (0–100)")
+	flag.StringVar(&quality, "quality", "original", "Качество по умолчанию: original, 720p, 480p, 360p, audio (требуется FFmpeg для снижения)")
 	flag.BoolVar(&startPaused, "paused", false, "Запустить эфир на паузе")
 	flag.BoolVar(&recursive, "recursive", true, "Рекурсивно сканировать вложенные папки")
 	flag.BoolVar(&forceTranscode, "transcode", false, "Принудительно перекодировать все файлы через FFmpeg")
@@ -113,6 +117,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	qualityPreset, ok := player.ParseQuality(strings.ToLower(strings.TrimSpace(quality)))
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Ошибка: неверное значение --quality %q (допустимо: original, 720p, 480p, 360p, audio)\n", quality)
+		os.Exit(1)
+	}
+	if qualityPreset != player.QualityOriginal && !sysaudio.HasFFmpeg() {
+		fmt.Fprintln(os.Stderr, "Предупреждение: ffmpeg не найден — снижение качества будет недоступно, используется original.")
+		qualityPreset = player.QualityOriginal
+	}
+
 	if token == "" {
 		token = server.GenerateToken(12)
 	}
@@ -148,6 +162,8 @@ func main() {
 			SystemAudioDevice: spec.DisplayName,
 			AutoPlay:          !startPaused,
 			Repeat:            repeatMode,
+			Volume:            volume,
+			Quality:           qualityPreset,
 		})
 		defer engine.Close()
 
@@ -187,6 +203,8 @@ func main() {
 			Repeat:           repeatMode,
 			AutoPlay:         !startPaused,
 			TranscodeEnabled: forceTranscode,
+			Volume:           volume,
+			Quality:          qualityPreset,
 		})
 		defer engine.Close()
 	}

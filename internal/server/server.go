@@ -318,13 +318,19 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wantTranscode := (track.NeedsTranscode || s.cfg.ForceTranscode || r.URL.Query().Get("transcode") == "1") && s.hasFFmpeg
+	qParam := strings.TrimSpace(r.URL.Query().Get("quality"))
+	quality := s.cfg.Engine.Snapshot().Quality
+	if parsed, ok := player.ParseQuality(qParam); ok {
+		quality = parsed
+	}
+
+	wantTranscode := (track.NeedsTranscode || s.cfg.ForceTranscode || r.URL.Query().Get("transcode") == "1" || quality != player.QualityOriginal) && s.hasFFmpeg
 	if wantTranscode {
 		startSec, _ := strconv.ParseFloat(r.URL.Query().Get("start"), 64)
 		if startSec < 0 {
 			startSec = 0
 		}
-		s.streamTranscodedTrack(w, r, track, startSec)
+		s.streamTranscodedTrack(w, r, track, startSec, quality)
 		return
 	}
 
@@ -444,30 +450,88 @@ func sendByteRange(w http.ResponseWriter, r *http.Request, f *os.File, start, en
 	_, _ = io.CopyN(w, f, length)
 }
 
-func (s *Server) streamTranscodedTrack(w http.ResponseWriter, r *http.Request, track media.Track, startSec float64) {
-	ctx := r.Context()
+// buildTranscodeArgs constructs fast, low-latency FFmpeg arguments for a target quality preset.
+func buildTranscodeArgs(track media.Track, startSec float64, quality player.Quality) ([]string, string) {
 	args := []string{"-hide_banner", "-loglevel", "error"}
 	if startSec > 0.5 {
 		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec))
 	}
 	args = append(args, "-i", track.Path)
 
-	if track.Kind == media.KindVideo {
+	if track.Kind == media.KindAudio || quality == player.QualityAudio {
+		audioBitrate := "192k"
+		switch quality {
+		case player.Quality720p:
+			audioBitrate = "128k"
+		case player.Quality480p, player.QualityAudio:
+			audioBitrate = "96k"
+		case player.Quality360p:
+			audioBitrate = "64k"
+		}
 		args = append(args,
-			"-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-			"-c:a", "aac", "-b:a", "160k",
-			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
-			"-f", "mp4", "pipe:1",
-		)
-		w.Header().Set("Content-Type", "video/mp4")
-	} else {
-		args = append(args,
-			"-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+			"-vn",
+			"-ac", "2",
+			"-c:a", "libmp3lame",
+			"-b:a", audioBitrate,
 			"-f", "mp3", "pipe:1",
 		)
-		w.Header().Set("Content-Type", "audio/mpeg")
+		return args, "audio/mpeg"
 	}
-	w.Header().Set("Cache-Control", "no-store")
+
+	// Video transcode presets tailored for smooth playback on weak clients
+	args = append(args,
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "zerolatency",
+		"-profile:v", "main",
+		"-level", "3.1",
+		"-pix_fmt", "yuv420p",
+		"-g", "50",
+	)
+
+	audioBitrate := "128k"
+	switch quality {
+	case player.Quality720p:
+		args = append(args,
+			"-vf", "scale=-2:'min(720,ih)':flags=fast_bilinear",
+			"-r", "30",
+			"-b:v", "2200k", "-maxrate", "2600k", "-bufsize", "4400k",
+		)
+		audioBitrate = "128k"
+	case player.Quality480p:
+		args = append(args,
+			"-vf", "scale=-2:'min(480,ih)':flags=fast_bilinear",
+			"-r", "30",
+			"-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
+		)
+		audioBitrate = "96k"
+	case player.Quality360p:
+		args = append(args,
+			"-vf", "scale=-2:'min(360,ih)':flags=fast_bilinear",
+			"-r", "25",
+			"-b:v", "500k", "-maxrate", "650k", "-bufsize", "1000k",
+		)
+		audioBitrate = "64k"
+	default: // original (container/codec remux transcode for MKV/AVI/etc.)
+		args = append(args, "-crf", "23")
+		audioBitrate = "160k"
+	}
+
+	args = append(args,
+		"-c:a", "aac", "-ac", "2", "-b:a", audioBitrate,
+		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-f", "mp4", "pipe:1",
+	)
+	return args, "video/mp4"
+}
+
+func (s *Server) streamTranscodedTrack(w http.ResponseWriter, r *http.Request, track media.Track, startSec float64, quality player.Quality) {
+	ctx := r.Context()
+	args, contentType := buildTranscodeArgs(track, startSec, quality)
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	stdout, err := cmd.StdoutPipe()
@@ -609,6 +673,8 @@ func (s *Server) handleControlAction(w http.ResponseWriter, r *http.Request) {
 		Enabled  *bool   `json:"enabled"`
 		Mode     string  `json:"mode"`
 		Rate     float64 `json:"rate"`
+		Volume   *int    `json:"volume"`
+		Quality  string  `json:"quality"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -649,13 +715,38 @@ func (s *Server) handleControlAction(w http.ResponseWriter, r *http.Request) {
 		}
 	case "rate":
 		snap = s.cfg.Engine.SetRate(req.Rate)
+	case "volume":
+		if req.Volume != nil {
+			snap = s.cfg.Engine.SetVolume(*req.Volume)
+		} else {
+			snap = s.cfg.Engine.Snapshot()
+		}
+	case "volume_by":
+		snap = s.cfg.Engine.AdjustVolume(int(req.Delta))
+	case "mute":
+		if req.Enabled != nil {
+			snap = s.cfg.Engine.SetMuted(*req.Enabled)
+		} else {
+			snap = s.cfg.Engine.ToggleMute()
+		}
+	case "quality":
+		if req.Quality != "" {
+			if q, ok := player.ParseQuality(req.Quality); ok {
+				snap = s.cfg.Engine.SetQuality(q)
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid quality preset"})
+				return
+			}
+		} else {
+			snap = s.cfg.Engine.CycleQuality()
+		}
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
 		return
 	}
 
 	if s.cfg.Broadcaster != nil {
-		s.cfg.Broadcaster.SetPaused(!snap.Playing)
+		s.cfg.Broadcaster.SetPaused(!snap.Playing || snap.Muted)
 	}
 
 	writeJSON(w, http.StatusOK, snap)

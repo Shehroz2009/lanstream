@@ -29,6 +29,7 @@
     iconVolOn: $("icon-vol-on"),
     iconVolOff: $("icon-vol-off"),
     localVolume: $("local-volume"),
+    localQuality: $("local-quality"),
     timeDisplay: $("time-display"),
     btnResync: $("btn-resync"),
     btnTheater: $("btn-theater"),
@@ -37,6 +38,8 @@
     trackTitle: $("track-title"),
     trackArtist: $("track-artist"),
     trackKindTag: $("track-kind-tag"),
+    serverQualityTag: $("server-quality-tag"),
+    serverVolTag: $("server-vol-tag"),
     streamUptime: $("stream-uptime"),
     btnViewerName: $("btn-viewer-name"),
     viewerNameForm: $("viewer-name-form"),
@@ -51,11 +54,17 @@
     hostControls: $("host-controls"),
     hostControlsHint: $("host-controls-hint"),
     hostToolbar: $("host-toolbar"),
+    qualitySelect: $("quality-select"),
     rateSelect: $("rate-select"),
     scrubRow: $("scrub-row"),
     hostSeek: $("host-seek"),
     scrubCurrent: $("scrub-current"),
     scrubTotal: $("scrub-total"),
+    ctrlServerMute: $("ctrl-server-mute"),
+    srvIconVolOn: $("srv-icon-vol-on"),
+    srvIconVolOff: $("srv-icon-vol-off"),
+    hostVolume: $("host-volume"),
+    hostVolumeVal: $("host-volume-val"),
 
     hostViewersCard: $("host-viewers-card"),
     btnRevokeAll: $("btn-revoke-all"),
@@ -112,8 +121,13 @@
     try { return (localStorage.getItem("lanstream_viewer_name") || "").trim(); } catch { return ""; }
   }
 
+  function loadLocalQuality() {
+    try { return localStorage.getItem("lanstream_local_quality") || "auto"; } catch { return "auto"; }
+  }
+
   const clientId = getOrCreateClientId();
   let viewerName = loadViewerName();
+  let localQuality = loadLocalQuality();
   let isHost = false;
   let canControl = false;
   let permissionsInitialized = false;
@@ -129,8 +143,11 @@
   let serverOffsetMs = 0;
   let currentTrackID = null;
   let currentMode = null;
+  let currentQuality = "original";
   let userUnlocked = false;
   let isScrubbing = false;
+  let isDraggingHostVolume = false;
+  let hostVolThrottleTimer = null;
   let queueFilter = "";
   let toastTimer = null;
 
@@ -169,8 +186,14 @@
     return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
   }
 
+  function effectiveQuality() {
+    if (!hasFFmpeg) return "original";
+    if (localQuality && localQuality !== "auto") return localQuality;
+    return (state && state.quality) ? state.quality : "original";
+  }
+
   function activeMediaEl() {
-    if (state && state.mode === "media" && state.currentTrack && state.currentTrack.kind === "video") {
+    if (state && state.mode === "media" && state.currentTrack && state.currentTrack.kind === "video" && effectiveQuality() !== "audio") {
       return el.video;
     }
     return el.audio;
@@ -192,15 +215,20 @@
   }
 
   function applyLocalVolume() {
-    const vol = Number(el.localVolume.value) / 100;
-    const muted = el.btnLocalMute.getAttribute("aria-pressed") === "true";
-    el.audio.volume = vol;
-    el.video.volume = vol;
-    el.audio.muted = muted;
-    el.video.muted = muted;
-    el.iconVolOn.hidden = muted || vol === 0;
-    el.iconVolOff.hidden = !(muted || vol === 0);
-    el.localVolume.setAttribute("aria-valuetext", muted ? "Без звука" : `${el.localVolume.value}%`);
+    const localVol = Number(el.localVolume.value) / 100;
+    const localMuted = el.btnLocalMute.getAttribute("aria-pressed") === "true";
+    const serverVol = (state && typeof state.volume === "number") ? (state.volume / 100) : 1;
+    const serverMuted = Boolean(state && state.muted);
+    const effectiveMuted = localMuted || serverMuted || localVol === 0 || serverVol === 0;
+    const effectiveVol = effectiveMuted ? 0 : Math.max(0, Math.min(1, localVol * serverVol));
+
+    el.audio.volume = effectiveVol;
+    el.video.volume = effectiveVol;
+    el.audio.muted = effectiveMuted;
+    el.video.muted = effectiveMuted;
+    el.iconVolOn.hidden = localMuted || localVol === 0;
+    el.iconVolOff.hidden = !(localMuted || localVol === 0);
+    el.localVolume.setAttribute("aria-valuetext", localMuted ? "Без звука" : `${el.localVolume.value}%`);
     syncSliderCSS(el.localVolume);
   }
 
@@ -297,7 +325,8 @@
       return;
     }
 
-    const isVideo = track.kind === "video";
+    const effQuality = effectiveQuality();
+    const isVideo = track.kind === "video" && effQuality !== "audio";
     const active = isVideo ? el.video : el.audio;
     const inactive = isVideo ? el.audio : el.video;
 
@@ -305,15 +334,27 @@
 
     el.video.hidden = !isVideo;
     el.audioStage.hidden = isVideo;
-    el.stage.dataset.kind = track.kind;
+    el.stage.dataset.kind = isVideo ? "video" : "audio";
 
     const targetPos = expectedPosition();
-    const needsTranscode = (track.needsTranscode || state.transcodeEnabled) && hasFFmpeg;
+    const needsTranscode = (track.needsTranscode || state.transcodeEnabled || effQuality !== "original") && hasFFmpeg;
     const trackChanged = currentTrackID !== track.id || currentMode !== state.mode;
+    const qualityChanged = currentQuality !== effQuality;
 
-    if (trackChanged || (needsTranscode && forceResync)) {
+    // Detect host seek/jump while playing a transcoded stream
+    let transcodedSeekNeeded = false;
+    if (!trackChanged && !qualityChanged && needsTranscode && active.dataset.transcoded === "1") {
+      const offset = Number(active.dataset.transcodeOffset || "0");
+      const actualPos = offset + (active.currentTime || 0);
+      if (active.readyState >= 1 && Math.abs(actualPos - targetPos) > 2.6) {
+        transcodedSeekNeeded = true;
+      }
+    }
+
+    if (trackChanged || qualityChanged || (needsTranscode && (forceResync || transcodedSeekNeeded))) {
       currentTrackID = track.id;
       currentMode = state.mode;
+      currentQuality = effQuality;
       const myToken = ++activeLoadToken;
 
       // Hard-reset element first so old cached/buffered track is dropped immediately
@@ -321,8 +362,8 @@
 
       const cacheBust = `v=${state.version}&t=${Date.now()}`;
       const srcUrl = needsTranscode
-        ? `/api/media/${track.id}?transcode=1&start=${targetPos.toFixed(1)}&${cacheBust}`
-        : `/api/media/${track.id}?${cacheBust}`;
+        ? `/api/media/${track.id}?transcode=1&quality=${encodeURIComponent(effQuality)}&start=${targetPos.toFixed(1)}&${cacheBust}`
+        : `/api/media/${track.id}?quality=original&${cacheBust}`;
       active.dataset.transcoded = needsTranscode ? "1" : "0";
       active.dataset.transcodeOffset = needsTranscode ? String(targetPos) : "0";
       active.src = srcUrl;
@@ -462,6 +503,48 @@
     el.ctrlRepeatLabel.textContent = repeatLabels[state.repeat] || "Повтор";
     el.ctrlRepeat.setAttribute("aria-pressed", state.repeat !== "off" ? "true" : "false");
     el.rateSelect.value = String(state.rate || 1);
+
+    // Quality controls
+    const srvQuality = state.quality || "original";
+    el.qualitySelect.value = srvQuality;
+    el.qualitySelect.disabled = !hasFFmpeg || state.mode === "system-audio";
+    el.qualitySelect.title = hasFFmpeg
+      ? "Качество трансляции по умолчанию для всех зрителей"
+      : "Установите ffmpeg на сервере для снижения качества";
+    el.localQuality.hidden = !hasFFmpeg || state.mode === "system-audio";
+    el.localQuality.value = localQuality;
+
+    const effQ = effectiveQuality();
+    const qualityNames = { "720p": "720p", "480p": "480p", "360p": "360p", audio: "ТОЛЬКО ЗВУК" };
+    if (effQ !== "original" && state.mode === "media") {
+      el.serverQualityTag.textContent = qualityNames[effQ] || effQ;
+      el.serverQualityTag.hidden = false;
+    } else {
+      el.serverQualityTag.hidden = true;
+    }
+
+    // Server master volume & mute
+    const srvVol = typeof state.volume === "number" ? state.volume : 100;
+    const srvMuted = Boolean(state.muted);
+    el.ctrlServerMute.setAttribute("aria-pressed", srvMuted ? "true" : "false");
+    el.srvIconVolOn.hidden = srvMuted || srvVol === 0;
+    el.srvIconVolOff.hidden = !(srvMuted || srvVol === 0);
+    if (!isDraggingHostVolume) {
+      el.hostVolume.value = String(srvVol);
+      el.hostVolume.setAttribute("aria-valuetext", srvMuted ? "Без звука" : `${srvVol}%`);
+      syncSliderCSS(el.hostVolume);
+      el.hostVolumeVal.textContent = srvMuted ? "0%" : `${srvVol}%`;
+    }
+    if (srvMuted) {
+      el.serverVolTag.textContent = "Звук выкл. хостом";
+      el.serverVolTag.hidden = false;
+    } else if (srvVol < 100) {
+      el.serverVolTag.textContent = `Эфир: ${srvVol}%`;
+      el.serverVolTag.hidden = false;
+    } else {
+      el.serverVolTag.hidden = true;
+    }
+    applyLocalVolume();
 
     // Queue badges
     el.queueBadges.innerHTML = "";
@@ -1058,6 +1141,43 @@
       sendControl("rate", { rate: Number(el.rateSelect.value) });
     });
 
+    el.qualitySelect.addEventListener("change", () => {
+      sendControl("quality", { quality: el.qualitySelect.value });
+    });
+
+    el.localQuality.addEventListener("change", () => {
+      localQuality = el.localQuality.value || "auto";
+      try { localStorage.setItem("lanstream_local_quality", localQuality); } catch {}
+      renderUI();
+      syncMediaPlayback(true);
+      const label = el.localQuality.options[el.localQuality.selectedIndex]?.textContent || localQuality;
+      showToast(`Качество на этом устройстве: ${label}`);
+    });
+
+    el.ctrlServerMute.addEventListener("click", () => {
+      sendControl("mute");
+    });
+
+    el.hostVolume.addEventListener("input", () => {
+      isDraggingHostVolume = true;
+      const val = Number(el.hostVolume.value);
+      syncSliderCSS(el.hostVolume);
+      el.hostVolumeVal.textContent = `${val}%`;
+      el.hostVolume.setAttribute("aria-valuetext", `${val}%`);
+      if (!hostVolThrottleTimer) {
+        hostVolThrottleTimer = setTimeout(() => {
+          hostVolThrottleTimer = null;
+          sendControl("volume", { volume: Number(el.hostVolume.value) });
+        }, 120);
+      }
+    });
+    el.hostVolume.addEventListener("change", () => {
+      isDraggingHostVolume = false;
+      clearTimeout(hostVolThrottleTimer);
+      hostVolThrottleTimer = null;
+      sendControl("volume", { volume: Number(el.hostVolume.value) });
+    });
+
     el.hostSeek.addEventListener("input", () => {
       isScrubbing = true;
       syncSliderCSS(el.hostSeek);
@@ -1182,6 +1302,19 @@
           e.preventDefault();
           sendControl("restart");
           break;
+        case "m":
+        case "M":
+          e.preventDefault();
+          sendControl("mute");
+          break;
+        case ",":
+          e.preventDefault();
+          sendControl("volume_by", { delta: -10 });
+          break;
+        case ".":
+          e.preventDefault();
+          sendControl("volume_by", { delta: 10 });
+          break;
       }
     });
   }
@@ -1230,6 +1363,7 @@
   async function init() {
     applyLocalVolume();
     syncSliderCSS(el.hostSeek);
+    syncSliderCSS(el.hostVolume);
     setupToolbarFallback();
     wireEvents();
 

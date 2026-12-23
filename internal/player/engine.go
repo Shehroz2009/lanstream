@@ -26,6 +26,27 @@ const (
 	RepeatOne RepeatMode = "one"
 )
 
+// Quality configures default broadcast quality / transcoding preset.
+type Quality string
+
+const (
+	QualityOriginal Quality = "original"
+	Quality720p     Quality = "720p"
+	Quality480p     Quality = "480p"
+	Quality360p     Quality = "360p"
+	QualityAudio    Quality = "audio"
+)
+
+// ParseQuality validates and normalizes a quality preset name.
+func ParseQuality(s string) (Quality, bool) {
+	switch Quality(s) {
+	case QualityOriginal, Quality720p, Quality480p, Quality360p, QualityAudio:
+		return Quality(s), true
+	default:
+		return QualityOriginal, false
+	}
+}
+
 // Snapshot is the authoritative broadcast state sent to viewers and host controls.
 type Snapshot struct {
 	Version           uint64        `json:"version"`
@@ -33,7 +54,9 @@ type Snapshot struct {
 	StreamTitle       string        `json:"streamTitle"`
 	SystemAudioDevice string        `json:"systemAudioDevice,omitempty"`
 	Playing           bool          `json:"playing"`
-	Muted             bool          `json:"muted"` // used in system-audio mode
+	Muted             bool          `json:"muted"`
+	Volume            int           `json:"volume"` // 0..100 server master volume
+	Quality           Quality       `json:"quality"`
 	Position          float64       `json:"position"`
 	Rate              float64       `json:"rate"`
 	Shuffle           bool          `json:"shuffle"`
@@ -59,6 +82,8 @@ type Engine struct {
 	cursor            int   // index into order
 	playing           bool
 	muted             bool
+	volume            int
+	quality           Quality
 	position          float64 // seconds at updatedAt
 	updatedAt         time.Time
 	startedAt         time.Time
@@ -89,6 +114,8 @@ type Config struct {
 	Repeat            RepeatMode
 	AutoPlay          bool
 	TranscodeEnabled  bool
+	Volume            int
+	Quality           Quality
 }
 
 // NewEngine creates and starts a broadcast playback engine.
@@ -103,6 +130,14 @@ func NewEngine(cfg Config) *Engine {
 		} else {
 			cfg.StreamTitle = "LAN Live Stream"
 		}
+	}
+	vol := cfg.Volume
+	if vol <= 0 || vol > 100 {
+		vol = 100
+	}
+	qual, ok := ParseQuality(string(cfg.Quality))
+	if !ok {
+		qual = QualityOriginal
 	}
 
 	tracksCopy := make([]media.Track, len(cfg.Tracks))
@@ -121,6 +156,8 @@ func NewEngine(cfg Config) *Engine {
 		order:             order,
 		cursor:            0,
 		playing:           cfg.AutoPlay && (cfg.Mode == ModeSystemAudio || len(tracksCopy) > 0),
+		volume:            vol,
+		quality:           qual,
 		position:          0,
 		updatedAt:         now,
 		startedAt:         now,
@@ -262,6 +299,8 @@ func (e *Engine) snapshotLocked(now time.Time) Snapshot {
 		SystemAudioDevice: e.systemAudioDevice,
 		Playing:           e.playing,
 		Muted:             e.muted,
+		Volume:            e.volume,
+		Quality:           e.quality,
 		Position:          math.Round(e.currentPositionLocked(now)*100) / 100,
 		Rate:              e.rate,
 		Shuffle:           e.shuffle,
@@ -321,7 +360,6 @@ func (e *Engine) Play() Snapshot {
 		}
 	}
 	e.playing = true
-	e.muted = false
 	e.updatedAt = now
 	e.version++
 	snap := e.snapshotLocked(now)
@@ -336,9 +374,6 @@ func (e *Engine) Pause() Snapshot {
 	now := time.Now()
 	e.position = e.currentPositionLocked(now)
 	e.playing = false
-	if e.mode == ModeSystemAudio {
-		e.muted = true
-	}
 	e.updatedAt = now
 	e.version++
 	snap := e.snapshotLocked(now)
@@ -566,6 +601,90 @@ func (e *Engine) SetRate(rate float64) Snapshot {
 	e.mu.Unlock()
 	e.broadcast(snap)
 	return snap
+}
+
+// SetVolume sets the server master volume (0..100) for all viewers.
+func (e *Engine) SetVolume(vol int) Snapshot {
+	e.mu.Lock()
+	now := time.Now()
+	if vol < 0 {
+		vol = 0
+	}
+	if vol > 100 {
+		vol = 100
+	}
+	e.volume = vol
+	if vol > 0 {
+		e.muted = false
+	}
+	e.version++
+	snap := e.snapshotLocked(now)
+	e.mu.Unlock()
+	e.broadcast(snap)
+	return snap
+}
+
+// AdjustVolume shifts the server master volume by delta (-100..+100).
+func (e *Engine) AdjustVolume(delta int) Snapshot {
+	e.mu.RLock()
+	cur := e.volume
+	e.mu.RUnlock()
+	return e.SetVolume(cur + delta)
+}
+
+// SetMuted sets server-wide mute state.
+func (e *Engine) SetMuted(muted bool) Snapshot {
+	e.mu.Lock()
+	now := time.Now()
+	e.muted = muted
+	e.version++
+	snap := e.snapshotLocked(now)
+	e.mu.Unlock()
+	e.broadcast(snap)
+	return snap
+}
+
+// ToggleMute toggles server-wide mute state.
+func (e *Engine) ToggleMute() Snapshot {
+	e.mu.RLock()
+	cur := e.muted
+	e.mu.RUnlock()
+	return e.SetMuted(!cur)
+}
+
+// SetQuality sets the default broadcast quality preset (original, 720p, 480p, 360p, audio).
+func (e *Engine) SetQuality(q Quality) Snapshot {
+	parsed, ok := ParseQuality(string(q))
+	if !ok {
+		return e.Snapshot()
+	}
+	e.mu.Lock()
+	now := time.Now()
+	e.quality = parsed
+	e.version++
+	snap := e.snapshotLocked(now)
+	e.mu.Unlock()
+	e.broadcast(snap)
+	return snap
+}
+
+// CycleQuality cycles original -> 720p -> 480p -> 360p -> audio -> original.
+func (e *Engine) CycleQuality() Snapshot {
+	e.mu.RLock()
+	cur := e.quality
+	e.mu.RUnlock()
+	switch cur {
+	case QualityOriginal:
+		return e.SetQuality(Quality720p)
+	case Quality720p:
+		return e.SetQuality(Quality480p)
+	case Quality480p:
+		return e.SetQuality(Quality360p)
+	case Quality360p:
+		return e.SetQuality(QualityAudio)
+	default:
+		return e.SetQuality(QualityOriginal)
+	}
 }
 
 // ReportTrackDuration updates unknown track duration reported by a media client.

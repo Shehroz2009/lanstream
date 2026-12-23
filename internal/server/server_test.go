@@ -272,3 +272,85 @@ func TestMediaStreamingRangeCapAndNoCache(t *testing.T) {
 		t.Fatalf("expected 206 with 512 suffix bytes, got %d len=%d", rec.Code, rec.Body.Len())
 	}
 }
+
+func TestServerVolumeMuteAndQualityPresets(t *testing.T) {
+	eng := player.NewEngine(player.Config{
+		Mode: player.ModeMedia,
+		Tracks: []media.Track{
+			{ID: 0, Path: "/tmp/movie.mp4", Title: "Movie", Kind: media.KindVideo, Duration: 600},
+		},
+		AutoPlay: true,
+	})
+	defer eng.Close()
+
+	srv := New(Config{
+		Engine:                eng,
+		StaticFS:              web.StaticFS(),
+		AllowLocalhostControl: true,
+		Port:                  8080,
+	})
+
+	// Set volume to 45%
+	req := httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"volume","volume":45}`))
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || eng.Snapshot().Volume != 45 {
+		t.Fatalf("expected volume 45, got code=%d vol=%d", rec.Code, eng.Snapshot().Volume)
+	}
+
+	// Adjust volume by -10% -> 35%
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"volume_by","delta":-10}`))
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || eng.Snapshot().Volume != 35 {
+		t.Fatalf("expected volume 35, got code=%d vol=%d", rec.Code, eng.Snapshot().Volume)
+	}
+
+	// Toggle mute on/off
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"mute"}`))
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !eng.Snapshot().Muted {
+		t.Fatalf("expected muted=true, got code=%d muted=%v", rec.Code, eng.Snapshot().Muted)
+	}
+
+	// Set quality preset to 360p
+	req = httptest.NewRequest(http.MethodPost, "/api/control/action", bytes.NewBufferString(`{"action":"quality","quality":"360p"}`))
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || eng.Snapshot().Quality != player.Quality360p {
+		t.Fatalf("expected quality 360p, got code=%d quality=%s", rec.Code, eng.Snapshot().Quality)
+	}
+
+	// Verify FFmpeg preset args for 360p video and audio-only mode
+	videoTrack := media.Track{Path: "/tmp/movie.mp4", Kind: media.KindVideo}
+	args360, ct360 := buildTranscodeArgs(videoTrack, 42.5, player.Quality360p)
+	if ct360 != "video/mp4" {
+		t.Fatalf("expected video/mp4 for 360p, got %s", ct360)
+	}
+	joined := string(bytes.Join(toByteSlices(args360), []byte(" ")))
+	if !bytes.Contains([]byte(joined), []byte("min(360,ih)")) || !bytes.Contains([]byte(joined), []byte("-ss 42.50")) {
+		t.Fatalf("unexpected 360p ffmpeg args: %s", joined)
+	}
+
+	argsAudio, ctAudio := buildTranscodeArgs(videoTrack, 10, player.QualityAudio)
+	if ctAudio != "audio/mpeg" {
+		t.Fatalf("expected audio/mpeg for audio-only preset, got %s", ctAudio)
+	}
+	joinedAudio := string(bytes.Join(toByteSlices(argsAudio), []byte(" ")))
+	if !bytes.Contains([]byte(joinedAudio), []byte("-vn")) || !bytes.Contains([]byte(joinedAudio), []byte("96k")) {
+		t.Fatalf("unexpected audio-only ffmpeg args: %s", joinedAudio)
+	}
+}
+
+func toByteSlices(ss []string) [][]byte {
+	out := make([][]byte, len(ss))
+	for i, s := range ss {
+		out[i] = []byte(s)
+	}
+	return out
+}
