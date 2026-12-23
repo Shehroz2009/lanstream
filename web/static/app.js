@@ -26,6 +26,11 @@
     pausedBanner: $("paused-banner"),
 
     btnLocalMute: $("btn-local-mute"),
+    playerTransport: $("player-transport"),
+    playerPrev: $("player-prev"),
+    playerPlay: $("player-play"),
+    playerPause: $("player-pause"),
+    playerNext: $("player-next"),
     iconVolOn: $("icon-vol-on"),
     iconVolOff: $("icon-vol-off"),
     localVolume: $("local-volume"),
@@ -183,6 +188,7 @@
   let hostVolThrottleTimer = null;
   let queueFilter = "";
   let toastTimer = null;
+  let mediaSessionBoundKey = "";
 
   function canOpenControlStudio() {
     return isHost || (canControl && tokenlessGranted);
@@ -210,6 +216,103 @@
       return true;
     }
     return false;
+  }
+
+  function setMediaAction(action, handler) {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.setActionHandler(action, handler);
+    } catch {}
+  }
+
+  function bindMediaSessionHandlers() {
+    if (!("mediaSession" in navigator)) return;
+    const controls = hasActiveControls();
+    const isSys = Boolean(state && state.mode === "system-audio");
+    const key = `${controls ? 1 : 0}:${isSys ? 1 : 0}`;
+    if (mediaSessionBoundKey === key) return;
+    mediaSessionBoundKey = key;
+
+    if (controls) {
+      setMediaAction("play", () => {
+        userUnlocked = true;
+        el.joinOverlay.hidden = true;
+        sendControl("play");
+      });
+      setMediaAction("pause", () => {
+        sendControl("pause");
+      });
+      setMediaAction("previoustrack", isSys ? null : () => sendControl("prev"));
+      setMediaAction("nexttrack", isSys ? null : () => sendControl("next"));
+      setMediaAction("seekbackward", isSys ? null : (details) => {
+        const offset = (details && details.seekOffset) ? details.seekOffset : 10;
+        sendControl("seek_by", { delta: -offset });
+      });
+      setMediaAction("seekforward", isSys ? null : (details) => {
+        const offset = (details && details.seekOffset) ? details.seekOffset : 10;
+        sendControl("seek_by", { delta: offset });
+      });
+      setMediaAction("seekto", isSys ? null : (details) => {
+        if (details && typeof details.seekTime === "number") {
+          sendControl("seek", { position: details.seekTime });
+        }
+      });
+    } else {
+      setMediaAction("play", () => {
+        userUnlocked = true;
+        el.joinOverlay.hidden = true;
+        tryPlay(activeMediaEl());
+      });
+      setMediaAction("pause", () => {
+        activeMediaEl().pause();
+      });
+      setMediaAction("previoustrack", null);
+      setMediaAction("nexttrack", null);
+      setMediaAction("seekbackward", null);
+      setMediaAction("seekforward", null);
+      setMediaAction("seekto", null);
+    }
+  }
+
+  function updateMediaSessionMetadata() {
+    if (!("mediaSession" in navigator) || !state) return;
+    try {
+      const isSys = state.mode === "system-audio";
+      const track = state.currentTrack;
+      const title = isSys
+        ? (state.streamTitle || "Системный звук")
+        : (track ? track.title : "LANStream");
+      const artist = isSys
+        ? (state.systemAudioDevice || "Прямой эфир")
+        : (track ? ([track.artist, track.album].filter(Boolean).join(" • ") || `Трек ${state.cursor + 1} из ${(state.queue || []).length}`) : "Прямой эфир");
+      if (typeof MediaMetadata !== "undefined") {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title,
+          artist,
+          album: "LANStream",
+        });
+      }
+      navigator.mediaSession.playbackState = state.playing ? "playing" : "paused";
+    } catch {}
+    updateMediaSessionPosition();
+  }
+
+  function updateMediaSessionPosition() {
+    if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function" || !state) return;
+    if (state.mode !== "media" || !state.currentTrack) return;
+    const active = activeMediaEl();
+    const dur = state.currentTrack.duration > 0
+      ? state.currentTrack.duration
+      : (Number.isFinite(active.duration) && active.duration > 0 ? active.duration : 0);
+    if (dur <= 0) return;
+    try {
+      const pos = Math.min(dur, Math.max(0, expectedPosition()));
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: state.rate || 1,
+        position: pos,
+      });
+    } catch {}
   }
 
   // Audio visualizer state
@@ -561,7 +664,11 @@
     // Host control state
     el.ctrlIconPlay.hidden = state.playing;
     el.ctrlIconPause.hidden = !state.playing;
+    el.playerPlay.classList.toggle("is-active", !state.playing);
+    el.playerPause.classList.toggle("is-active", state.playing);
     el.ctrlShuffle.setAttribute("aria-pressed", state.shuffle ? "true" : "false");
+    bindMediaSessionHandlers();
+    updateMediaSessionMetadata();
 
     const repeatLabels = { off: "Повтор: выкл", all: "Повтор: все", one: "Повтор: 1" };
     el.ctrlRepeatLabel.textContent = repeatLabels[state.repeat] || "Повтор";
@@ -642,6 +749,8 @@
       btn.setAttribute("aria-disabled", enabled ? "false" : "true");
       btn.style.opacity = enabled ? "1" : "0.4";
     }
+    el.playerPrev.disabled = !enabled;
+    el.playerNext.disabled = !enabled;
     el.rateSelect.disabled = !enabled;
   }
 
@@ -926,6 +1035,8 @@
     canControl = nextCanControl;
     permissionsInitialized = true;
     updateHostVisibility();
+    bindMediaSessionHandlers();
+    updateMediaSessionMetadata();
     if (maybeRedirectOutOfControl()) return;
     if (maybeAutoRedirectToControl()) return;
     renderQueue();
@@ -1181,6 +1292,22 @@
           setTimeout(() => fetchState(), 180);
         }
       });
+    });
+
+    // Player bar transport controls (visible when user has control rights)
+    el.playerPrev.addEventListener("click", () => {
+      if (el.playerPrev.disabled) return;
+      sendControl("prev");
+    });
+    el.playerPlay.addEventListener("click", () => {
+      userUnlocked = true;
+      el.joinOverlay.hidden = true;
+      sendControl("play");
+    });
+    el.playerPause.addEventListener("click", () => sendControl("pause"));
+    el.playerNext.addEventListener("click", () => {
+      if (el.playerNext.disabled) return;
+      sendControl("next");
     });
 
     // Host controls
@@ -1488,6 +1615,8 @@
       }
       document.title = "LANStream — Прямой эфир";
     }
+    el.playerTransport.hidden = !hasActiveControls();
+    bindMediaSessionHandlers();
   }
 
   function setupSwitchFallback() {

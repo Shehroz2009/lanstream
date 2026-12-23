@@ -90,6 +90,31 @@
 
         <div class="stage-bar">
           <div class="stage-bar-left">
+            <div id="player-transport" class="player-transport" role="group" aria-label="Управление треком" hidden>
+              <button type="button" id="player-prev" class="icon-btn" aria-label="Предыдущий трек" title="Предыдущий трек (B)">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                  <rect x="4" y="5" width="2.5" height="14" rx="1"></rect>
+                  <polygon points="20,5 8,12 20,19"></polygon>
+                </svg>
+              </button>
+              <button type="button" id="player-play" class="icon-btn" aria-label="Играть" title="Играть">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                  <polygon points="6,4 20,12 6,20"></polygon>
+                </svg>
+              </button>
+              <button type="button" id="player-pause" class="icon-btn" aria-label="Пауза" title="Пауза">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                  <rect x="5" y="4" width="5" height="16" rx="1"></rect>
+                  <rect x="14" y="4" width="5" height="16" rx="1"></rect>
+                </svg>
+              </button>
+              <button type="button" id="player-next" class="icon-btn" aria-label="Следующий трек" title="Следующий трек (N)">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true">
+                  <polygon points="4,5 16,12 4,19"></polygon>
+                  <rect x="17.5" y="5" width="2.5" height="14" rx="1"></rect>
+                </svg>
+              </button>
+            </div>
             <button type="button" id="btn-local-mute" class="icon-btn" aria-label="Выключить звук локально" aria-pressed="false" title="Звук (локально)">
               <svg id="icon-vol-on" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>

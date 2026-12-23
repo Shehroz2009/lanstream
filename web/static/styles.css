@@ -493,6 +493,30 @@ p {
   flex-shrink: 0;
 }
 
+.player-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  margin-right: 2px;
+  border-right: 1px solid rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+}
+
+.player-transport[hidden] {
+  display: none;
+}
+
+.icon-btn.is-active {
+  background: rgba(255, 59, 48, 0.85);
+  color: #ffffff;
+}
+
+.icon-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
 .icon-btn,
 .text-btn {
   display: inline-flex;
