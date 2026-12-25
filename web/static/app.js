@@ -124,7 +124,7 @@
   function writeClientIDCookie(id) {
     try {
       document.cookie = `lanstream_client_id=${encodeURIComponent(id)}; Path=/; Max-Age=2592000; SameSite=Lax`;
-    } catch {}
+    } catch (_e) {}
   }
 
   function getOrCreateClientId() {
@@ -133,7 +133,7 @@
     try {
       const existing = localStorage.getItem(key);
       if (existing && existing.length >= 8) id = existing;
-    } catch {}
+    } catch (_e) {}
     if (!id) {
       const fromCookie = readCookie(key);
       if (fromCookie && fromCookie.length >= 8) id = fromCookie;
@@ -147,17 +147,17 @@
       }
       id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
     }
-    try { localStorage.setItem(key, id); } catch {}
+    try { localStorage.setItem(key, id); } catch (_e) {}
     writeClientIDCookie(id);
     return id;
   }
 
   function loadViewerName() {
-    try { return (localStorage.getItem("lanstream_viewer_name") || "").trim(); } catch { return ""; }
+    try { return (localStorage.getItem("lanstream_viewer_name") || "").trim(); } catch (_e) { return ""; }
   }
 
   function loadLocalQuality() {
-    try { return localStorage.getItem("lanstream_local_quality") || "auto"; } catch { return "auto"; }
+    try { return localStorage.getItem("lanstream_local_quality") || "auto"; } catch (_e) { return "auto"; }
   }
 
   const clientId = getOrCreateClientId();
@@ -211,7 +211,7 @@
       const msg = !canControl
         ? "Хост отозвал доступ к управлению"
         : "Хост включил требование токена для /control";
-      try { sessionStorage.setItem("lanstream_notice", msg); } catch {}
+      try { sessionStorage.setItem("lanstream_notice", msg); } catch (_e) {}
       window.location.replace("/");
       return true;
     }
@@ -222,7 +222,7 @@
     if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.setActionHandler(action, handler);
-    } catch {}
+    } catch (_e) {}
   }
 
   function bindMediaSessionHandlers() {
@@ -293,7 +293,7 @@
         });
       }
       navigator.mediaSession.playbackState = state.playing ? "playing" : "paused";
-    } catch {}
+    } catch (_e) {}
     updateMediaSessionPosition();
   }
 
@@ -312,7 +312,7 @@
         playbackRate: state.rate || 1,
         position: pos,
       });
-    } catch {}
+    } catch (_e) {}
   }
 
   // Audio visualizer state
@@ -412,7 +412,7 @@
         analyser.connect(audioCtx.destination);
         wiredMediaElements.add(mediaEl);
       }
-    } catch {
+    } catch (_e) {
       // Fallback visualizer runs cleanly if Web Audio is restricted (e.g. HLS on iOS Safari)
     }
   }
@@ -422,13 +422,13 @@
       await mediaEl.play();
       userUnlocked = true;
       el.joinOverlay.hidden = true;
-    } catch {
+    } catch (_e) {
       el.joinOverlay.hidden = false;
     }
   }
 
   function makeMonogram(title) {
-    const words = (title || "LS").replace(/[^\p{L}\p{N}\s]/gu, "").trim().split(/\s+/).filter(Boolean);
+    const words = (title || "LS").replace(/[^a-zA-Z0-9\u0400-\u04FF\s]/g, "").trim().split(/\s+/).filter(Boolean);
     if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
     return (words[0] || "LS").slice(0, 2).toUpperCase();
   }
@@ -541,7 +541,7 @@
           const target = expectedPosition();
           const dur = Number.isFinite(active.duration) && active.duration > 0 ? active.duration : (track.duration || 0);
           if (target > 0.4 && (dur <= 0 || target < dur - 0.6)) {
-            try { active.currentTime = target; } catch {}
+            try { active.currentTime = target; } catch (_e) {}
           }
         };
         active.addEventListener("loadedmetadata", seekOnceReady, { once: true });
@@ -565,7 +565,7 @@
       if (forceResync || drift > 1.35) {
         if (active.readyState >= 1) {
           const safeTarget = dur > 1 ? Math.min(targetPos, dur - 0.6) : targetPos;
-          try { active.currentTime = Math.max(0, safeTarget); } catch {}
+          try { active.currentTime = Math.max(0, safeTarget); } catch (_e) {}
         }
       }
     }
@@ -878,7 +878,7 @@
       }
       const next = await res.json();
       applySnapshot(next);
-    } catch {
+    } catch (_e) {
       showToast("Ошибка связи с сервером");
     }
   }
@@ -897,7 +897,7 @@
       const data = await res.json();
       renderViewers(data.viewers || []);
       showToast(allow ? "Управление выдано зрителю" : "Управление отозвано");
-    } catch {
+    } catch (_e) {
       showToast("Ошибка связи с сервером");
     }
   }
@@ -915,7 +915,7 @@
       const data = await res.json();
       renderViewers(data.viewers || []);
       showToast("Управление отозвано у всех зрителей");
-    } catch {
+    } catch (_e) {
       showToast("Ошибка связи с сервером");
     }
   }
@@ -929,7 +929,7 @@
         const data = await res.json();
         renderViewers(data.viewers || []);
       }
-    } catch {}
+    } catch (_e) {}
   }
 
   function renderViewers(list) {
@@ -1051,7 +1051,7 @@
         const snap = await res.json();
         applySnapshot(snap);
       }
-    } catch {}
+    } catch (_e) {}
   }
 
   function connectSSE() {
@@ -1087,7 +1087,7 @@
         if (data && data.serverTimeMs) {
           serverOffsetMs = data.serverTimeMs - Date.now();
         }
-      } catch {}
+      } catch (_e) {}
     });
 
     es.addEventListener("state", (ev) => {
@@ -1097,21 +1097,21 @@
       try {
         const snap = JSON.parse(ev.data);
         applySnapshot(snap);
-      } catch {}
+      } catch (_e) {}
     });
 
     es.addEventListener("permissions", (ev) => {
       lastServerSignalMs = Date.now();
       try {
         handlePermissionUpdate(JSON.parse(ev.data));
-      } catch {}
+      } catch (_e) {}
     });
 
     es.addEventListener("viewers", (ev) => {
       lastServerSignalMs = Date.now();
       try {
         renderViewers(JSON.parse(ev.data));
-      } catch {}
+      } catch (_e) {}
     });
 
     es.addEventListener("error", () => {
@@ -1208,7 +1208,11 @@
           ? `rgba(255, 59, 48, ${(0.18 + energy * 0.52).toFixed(2)})`
           : "rgba(155, 163, 176, 0.14)";
         ctx.beginPath();
-        ctx.roundRect(x, y, barW, bh, 3);
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, barW, bh, 3);
+        } else {
+          ctx.rect(x, y, barW, bh);
+        }
         ctx.fill();
       }
     }
@@ -1274,7 +1278,7 @@
       try {
         await navigator.clipboard.writeText(shareUrl);
         showToast(`Ссылка скопирована: ${shareUrl}`);
-      } catch {
+      } catch (_e) {
         showToast(`Адрес эфира: ${shareUrl}`);
       }
     });
@@ -1358,10 +1362,11 @@
 
     el.localQuality.addEventListener("change", () => {
       localQuality = el.localQuality.value || "auto";
-      try { localStorage.setItem("lanstream_local_quality", localQuality); } catch {}
+      try { localStorage.setItem("lanstream_local_quality", localQuality); } catch (_e) {}
       renderUI();
       syncMediaPlayback(true);
-      const label = el.localQuality.options[el.localQuality.selectedIndex]?.textContent || localQuality;
+      const selectedOpt = el.localQuality.options[el.localQuality.selectedIndex];
+      const label = (selectedOpt && selectedOpt.textContent) ? selectedOpt.textContent : localQuality;
       showToast(`Качество на этом устройстве: ${label}`);
     });
 
@@ -1427,7 +1432,7 @@
           showToast(tokenlessGranted
             ? "Допущенные зрители могут входить в /control без токена"
             : "Для входа в /control снова требуется токен");
-        } catch {
+        } catch (_e) {
           el.toggleTokenless.checked = tokenlessGranted;
           showToast("Ошибка связи с сервером");
         }
@@ -1448,7 +1453,7 @@
       e.preventDefault();
       const nextName = el.viewerNameInput.value.trim().slice(0, 32);
       viewerName = nextName;
-      try { localStorage.setItem("lanstream_viewer_name", viewerName); } catch {}
+      try { localStorage.setItem("lanstream_viewer_name", viewerName); } catch (_e) {}
       el.viewerNameForm.hidden = true;
       updateViewerNameButton();
       try {
@@ -1458,7 +1463,7 @@
           body: JSON.stringify({ clientId, name: viewerName }),
         });
         showToast(viewerName ? `Имя сохранено: ${viewerName}` : "Имя очищено");
-      } catch {}
+      } catch (_e) {}
     });
 
     el.hostAuthForm.addEventListener("submit", async (e) => {
@@ -1485,7 +1490,7 @@
         connectSSE();
         fetchHostViewers();
         showToast("Пульт управления разблокирован");
-      } catch {
+      } catch (_e) {
         el.hostAuthError.textContent = "Ошибка сети";
         el.hostAuthError.hidden = false;
       }
@@ -1641,7 +1646,7 @@
         sessionStorage.removeItem("lanstream_notice");
         showToast(notice);
       }
-    } catch {}
+    } catch (_e) {}
 
     try {
       const whoParams = new URLSearchParams();
@@ -1660,7 +1665,7 @@
         mediaHlsEnabled = Boolean(info.mediaHlsEnabled);
         lanUrls = Array.isArray(info.lanUrls) ? info.lanUrls : [];
       }
-    } catch {}
+    } catch (_e) {}
 
     if (maybeAutoRedirectToControl()) return;
 
